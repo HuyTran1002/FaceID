@@ -929,8 +929,14 @@ app.whenReady().then(() => {
         if (fs.existsSync(flagPath)) fs.unlinkSync(flagPath);
     } catch(e) {}
     
-    // AutoRun chuẩn hóa (Native reg.exe thay thế PowerShell)
+    // AutoRun chuẩn hóa (Native reg.exe thay thế PowerShell, tránh đăng ký electron.exe dư thừa khi dev)
     try {
+        // Luôn dọn key electron.app.Electron dư thừa nếu từng được tạo từ môi trường dev cũ
+        spawn('reg.exe', [
+            'delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+            '/v', 'electron.app.Electron', '/f'
+        ], { windowsHide: true });
+
         const portablePath = process.env.PORTABLE_EXECUTABLE_FILE;
         if (app.isPackaged && portablePath) {
             app.setLoginItemSettings({ openAtLogin: false });
@@ -940,18 +946,21 @@ app.whenReady().then(() => {
                 'add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
                 '/v', 'FaceID Security', '/t', 'REG_SZ', '/d', `"${portablePath}" --startup`, '/f'
             ], { windowsHide: true });
-        } else {
+        } else if (app.isPackaged) {
             spawn('reg.exe', [
                 'delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
                 '/v', 'FaceID Security', '/f'
             ], { windowsHide: true });
 
-            // Trong môi trường Dev hoặc bản cài đặt thường
+            // Bản cài đặt thường (không phải Portable)
             app.setLoginItemSettings({
                 openAtLogin: true,
                 path: process.execPath,
-                args: app.isPackaged ? ['--startup'] : [__dirname, '--startup']
+                args: ['--startup']
             });
+        } else {
+            // Môi trường Dev: KHÔNG đăng ký electron.exe vào Windows Startup và KHÔNG xóa key bản cài chính
+            app.setLoginItemSettings({ openAtLogin: false });
         }
     } catch(e) {
         logToFile('AutoRun Registration Error: ' + e.message);
