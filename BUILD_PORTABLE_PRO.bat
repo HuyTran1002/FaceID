@@ -17,6 +17,10 @@ call .venv\Scripts\pyinstaller --noconfirm --onedir --console --clean ^
   --hidden-import "mediapipe" ^
   --collect-data "face_recognition_models" ^
   --collect-all "mediapipe" ^
+  --exclude-module "tkinter" ^
+  --exclude-module "_tkinter" ^
+  --exclude-module "tcl" ^
+  --exclude-module "tk" ^
   --noupx ^
   --distpath "python_core" ^
   face_logic.py

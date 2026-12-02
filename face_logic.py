@@ -1,5 +1,12 @@
 import sys
 import os
+
+# Giới hạn số luồng BLAS/OMP để tránh bùng nổ ~650MB Private Commit trên CPU nhiều nhân
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import json
 import base64
 # pyrefly: ignore [missing-import]
@@ -46,6 +53,8 @@ scan_state = {
     "best_reg_frame": None, # Ảnh nhìn thẳng nhất để làm profile
     "best_reg_pitch": 999.0, # Độ nghiêng thấp nhất tìm thấy
     "miss_counter": 0,       # Bộ đếm sai số linh hoạt (v4.2.0)
+    "occlusion_counter": 0,
+    "no_face_streak": 0,
     "awaiting_blink": None,  # Tối ưu hóa: Bỏ qua face_encodings nặng khi đang chờ chớp mắt
     # --- ANTI-SPOOFING STATE v6.0 ---
     "liveness": {
@@ -256,6 +265,20 @@ def reset_liveness_state():
         "frames_checked": 0
     }
 
+def reset_scan_state():
+    """Reset toàn bộ trạng thái phiên quét để tránh rò rỉ giữa các phiên."""
+    scan_state["is_active"] = False
+    scan_state["encodings"] = []
+    scan_state["angles"] = []
+    scan_state["verify_buffer"] = []
+    scan_state["last_match"] = None
+    scan_state["best_reg_frame"] = None
+    scan_state["best_reg_pitch"] = 999.0
+    scan_state["miss_counter"] = 0
+    scan_state["occlusion_counter"] = 0
+    scan_state["no_face_streak"] = 0
+    reset_liveness_state()
+
 def adjust_gamma(image, gamma=1.0):
     # Cân bằng lại độ sáng để khử lóa (v5.0)
     invGamma = 1.0 / gamma
@@ -400,6 +423,26 @@ except Exception as e:
 # Cache dữ liệu khuôn mặt (v3.0.0 - SMART SYNC)
 registered_faces_cache = None
 last_cache_mtime = 0
+_thumbnail_cache = {}
+
+def get_profile_thumbnail_b64(user_data_path, thumb_name):
+    """Đọc và cache ảnh thumbnail theo mtime để không đọc đĩa ở mỗi frame."""
+    if not user_data_path or not thumb_name:
+        return ""
+    profile_path = os.path.join(user_data_path, 'profiles', thumb_name)
+    if not os.path.exists(profile_path):
+        return ""
+    try:
+        mtime = os.path.getmtime(profile_path)
+        cached = _thumbnail_cache.get(profile_path)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        with open(profile_path, "rb") as img_f:
+            b64 = base64.b64encode(img_f.read()).decode('utf-8')
+        _thumbnail_cache[profile_path] = (mtime, b64)
+        return b64
+    except Exception:
+        return ""
 
 def get_faces(user_data_path):
     global registered_faces_cache, last_cache_mtime
@@ -433,10 +476,23 @@ while True:
     try:
         input_data = json.loads(line)
         mode, image_b64, face_name, user_data_path = input_data.get('mode'), input_data.get('image_data'), input_data.get('faceName', 'User'), input_data.get('user_data_path', '')
+        if mode == 'reset_scan':
+            reset_scan_state()
+            print(json.dumps({"success": True, "status": "reset_ok"}), flush=True)
+            continue
+        if mode == 'shutdown':
+            try:
+                detector.close()
+            except Exception:
+                pass
+            print(json.dumps({"success": True, "status": "shutdown_ok"}), flush=True)
+            break
+        if mode in ('lock_keys', 'unlock_keys'):
+            continue
         if not image_b64: continue
         if mode == 'register' and not scan_state.get("is_active"):
-            scan_state.update({"is_active": True, "encodings": [], "angles": [], "best_reg_frame": None, "best_reg_pitch": 999.0})
-            reset_liveness_state()
+            reset_scan_state()
+            scan_state["is_active"] = True
         if mode == 'detect' and scan_state["liveness"]["frames_checked"] == 0:
             reset_liveness_state()  # Reset liveness khi bắt đầu phiên detect mới
         if isinstance(image_b64, str) and ',' in image_b64: image_b64 = image_b64.split(',')[1]
@@ -449,7 +505,16 @@ while True:
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_img)
         res = detector.detect(mp_img)
         if not res.face_landmarks:
-            print(json.dumps({"success": False, "status": "no_face"}), flush=True); continue
+            scan_state["no_face_streak"] = scan_state.get("no_face_streak", 0) + 1
+            if scan_state["no_face_streak"] >= 3:
+                scan_state["verify_buffer"] = []
+                scan_state["last_match"] = None
+                scan_state["occlusion_counter"] = 0
+                ab = scan_state.get("awaiting_blink")
+                if ab and (time.time() - ab.get("start_time", 0) > 2.0):
+                    reset_liveness_state()
+            print(json.dumps({"success": False, "status": "no_face", "detail": "Không tìm thấy khuôn mặt"}), flush=True); continue
+        scan_state["no_face_streak"] = 0
         landmarks = res.face_landmarks[0]
         blendshapes = res.face_blendshapes[0] if res.face_blendshapes else []
         pitch = calculate_pitch_cleanroom(landmarks, w, h)
@@ -479,7 +544,10 @@ while True:
         if now - last_biodata_update > 2:
             current_biodata.update({"bpm": random.randint(68, 85), "focus": round(random.uniform(0.92, 0.99), 2), "skin": skin_hex})
             last_biodata_update = now
+        ys_px = [lm.y * h for lm in landmarks]; xs_px = [lm.x * w for lm in landmarks]
+        y1, y2, x1, x2 = max(0, int(min(ys_px)) - 20), min(h, int(max(ys_px)) + 20), max(0, int(min(xs_px)) - 20), min(w, int(max(xs_px)) + 20)
         features = {
+            "bbox": [round(x1 / w, 4), round(y1 / h, 4), round(x2 / w, 4), round(y2 / h, 4)],
             "silhouette": [[landmarks[i].x, landmarks[i].y] for i in sil_idx],
             "left_eye": [[landmarks[i].x, landmarks[i].y] for i in le_idx], "right_eye": [[landmarks[i].x, landmarks[i].y] for i in re_idx],
             "lips": [[landmarks[i].x, landmarks[i].y] for i in li_idx],
@@ -488,8 +556,6 @@ while True:
             "bio": current_biodata,
             "occlusion": {"mouth": mouth_occluded}
         }
-        ys_px = [lm.y * h for lm in landmarks]; xs_px = [lm.x * w for lm in landmarks]
-        y1, y2, x1, x2 = max(0, int(min(ys_px)) - 20), min(h, int(max(ys_px)) + 20), max(0, int(min(xs_px)) - 20), min(w, int(max(xs_px)) + 20)
         
         # 3. CHỈNH SỬA VÙNG ROI (v2.8.0)
         roi = raw_img[y1:y2, x1:x2]
@@ -555,7 +621,7 @@ while True:
 
         # Áp dụng bộ lọc khử lóa kính cho vùng mắt/mặt
         roi_stabilized = get_stabilized_img(roi)
-        rgb_roi = cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB)
+        rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
         
         # Encoding trên vùng ROI đã được làm sạch (Lazy Loaded)
         encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
@@ -573,10 +639,10 @@ while True:
             reg = get_faces(user_data_path)
             if not reg:
                 print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True); continue
-            known_encs = [np.array(f['model']) for f in reg]; names = [f['name'] for f in reg]
+            known_encs = [np.array(f['model']) for f in reg]
             
             dists = get_face_recognition().face_distance(known_encs, cur_enc)
-            min_dist = min(dists) if len(dists) > 0 else 1.0
+            min_dist = float(min(dists)) if len(dists) > 0 else 1.0
             
             # --- ANTI-SPOOFING CHECK v6.0 ---
             liveness_result = run_liveness_check(roi, landmarks, w, h, scan_state["liveness"])
@@ -601,31 +667,23 @@ while True:
             similarity_pct = max(0.0, (1.0 - min_dist ** 3)) * 100.0
             similarity_pct = round(similarity_pct, 2)
             
-            match_idx = np.argmin(dists)
+            match_idx = int(np.argmin(dists))
             user_obj = reg[match_idx]
             match_name = user_obj['name']
-            
-            # Lấy ảnh hồ sơ (Profile Vision v3.5.0)
-            profile_b64 = ""
-            if 'thumbnail' in user_obj:
-                profile_path = os.path.join(user_data_path, 'profiles', user_obj['thumbnail'])
-                if os.path.exists(profile_path):
-                    with open(profile_path, "rb") as img_f:
-                        profile_b64 = base64.b64encode(img_f.read()).decode('utf-8')
             
             # Tăng bộ đếm quét (tối đa 5 lần)
             scan_state["verify_buffer"].append({"dist": min_dist, "similarity": similarity_pct, "name": match_name})
             scan_count = len(scan_state["verify_buffer"])
             max_scans = 5
             
-            # --- CONSENSUS VOTING: 3/5 lần đạt ≥ 93% cùng 1 người → Mở khóa ---
-            VOTE_THRESHOLD_PCT = 93.0
+            # --- CONSENSUS VOTING: Dùng ngưỡng động theo current_threshold ---
+            vote_threshold_pct = round((1.0 - (current_threshold ** 3)) * 100.0, 2)
             VOTES_REQUIRED = 3
             
             # Đếm số phiếu đạt ngưỡng cho từng người
             vote_counts = {}
             for scan in scan_state["verify_buffer"]:
-                if scan["similarity"] >= VOTE_THRESHOLD_PCT:
+                if scan["similarity"] >= vote_threshold_pct:
                     n = scan["name"]
                     vote_counts[n] = vote_counts.get(n, 0) + 1
             
@@ -634,6 +692,14 @@ while True:
             best_votes = vote_counts.get(best_candidate, 0) if best_candidate else 0
             
             progress = int((scan_count / max_scans) * 100)
+            
+            # Chỉ trả profile/tên khi đã có ứng viên vượt ngưỡng hợp lệ (tránh hiển thị nhầm cho người lạ)
+            candidate_valid = bool(best_votes >= 1 or similarity_pct >= vote_threshold_pct)
+            display_name = best_candidate or (match_name if similarity_pct >= vote_threshold_pct else None)
+            profile_b64 = ""
+            if candidate_valid and display_name:
+                cand_obj = next((f for f in reg if f.get('name') == display_name), user_obj)
+                profile_b64 = get_profile_thumbnail_b64(user_data_path, cand_obj.get('thumbnail', ''))
             
             # Thông tin liveness cho UI
             liveness_info = {
@@ -658,11 +724,15 @@ while True:
                         "success": True,
                         "status": "blink_required",
                         "match": best_candidate,
+                        "candidate_valid": True,
                         "profile_img": profile_b64,
                         "progress": progress,
                         "features": features,
                         "pitch": pitch,
                         "similarity": similarity_pct,
+                        "threshold": vote_threshold_pct,
+                        "votes": best_votes,
+                        "votes_required": VOTES_REQUIRED,
                         "liveness": liveness_info,
                         "detail": f"✅ Nhận diện OK ({similarity_pct:.1f}%) — Vui lòng CHỚP MẮT để xác nhận người thật"
                     }), flush=True)
@@ -670,17 +740,16 @@ while True:
                     continue
                 
                 # ĐẠT ĐỦ PHIẾU + ĐÃ CHỚP MẮT → MỞ KHÓA
-                scan_state["verify_buffer"] = []
-                scan_state["miss_counter"] = 0
-                scan_state["last_match"] = None
-                scan_state["awaiting_blink"] = None
-                reset_liveness_state()
+                reset_scan_state()
                 print(json.dumps({
                     "success": True, 
                     "status": "success", 
                     "match": best_candidate, 
                     "profile_img": profile_b64,
-                    "features": features, 
+                    "candidate_valid": True,
+                    "threshold": vote_threshold_pct,
+                    "votes": best_votes,
+                    "votes_required": VOTES_REQUIRED,
                     "pitch": pitch,
                     "similarity": similarity_pct,
                     "liveness": liveness_info,
@@ -695,27 +764,36 @@ while True:
                 reset_liveness_state()
                 
                 print(json.dumps({
-                    "success": True, 
-                    "status": "unknown", 
-                    "features": features, 
-                    "pitch": pitch, 
+                    "success": True,
+                    "status": "unknown",
+                    "candidate_valid": False,
+                    "features": features,
+                    "pitch": pitch,
+                    "similarity": best_scan["similarity"],
+                    "threshold": vote_threshold_pct,
+                    "votes": best_votes,
+                    "votes_required": VOTES_REQUIRED,
                     "occlusion": mouth_occluded,
                     "liveness": liveness_info,
                     "detail": f"Không đủ phiếu xác thực ({best_votes}/{VOTES_REQUIRED}). Cao nhất: {best_scan['similarity']:.1f}%"
                 }), flush=True)
             else:
                 # ĐANG QUÉT → Hiển thị tiến trình
-                scan_state["last_match"] = match_name
+                scan_state["last_match"] = display_name
                 blink_status = f" | 👁️ Blink: {'✓' if liveness_result['blink_detected'] else '✗'}({liveness_result['blink_count']})"
                 print(json.dumps({
-                    "success": True, 
-                    "status": "verifying", 
-                    "match": match_name, 
-                    "profile_img": profile_b64,
-                    "progress": progress, 
-                    "features": features, 
+                    "success": True,
+                    "status": "verifying",
+                    "match": display_name,
+                    "candidate_valid": candidate_valid,
+                    "profile_img": profile_b64 if candidate_valid else "",
+                    "progress": progress,
+                    "features": features,
                     "pitch": pitch,
                     "similarity": similarity_pct,
+                    "threshold": vote_threshold_pct,
+                    "votes": best_votes,
+                    "votes_required": VOTES_REQUIRED,
                     "liveness": liveness_info,
                     "detail": f"QUÉT {scan_count}/{max_scans} — Giống: {similarity_pct:.1f}% | Phiếu: {best_votes}/{VOTES_REQUIRED}{blink_status}"
                 }), flush=True)
@@ -783,8 +861,8 @@ while True:
                 }
                 reg.append(user)
                 save_registered_faces(user_data_path, reg)
-                print(json.dumps({"success": True, "status": "sculpt_complete", "progress": 100, "pitch": pitch}), flush=True)
-                scan_state["is_active"] = False
+                print(json.dumps({"success": True, "status": "sculpt_complete", "progress": 100, "pitch": pitch, "features": features}), flush=True)
+                reset_scan_state()
             else:
                 print(json.dumps({"success": True, "status": "sculpting", "progress": prog, "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
     except Exception as e:

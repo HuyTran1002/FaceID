@@ -20,9 +20,15 @@ let currentAuthAction = "";
 let cameraStream = null;
 let currentFPS = 10; // Mặc định 10 FPS để tiết kiệm CPU khi chờ (v4.2.0)
 let scanTimeout = null; // Quản lý thời gian chờ quét (v4.5.0)
+let scanSessionId = 0; // Token chống race condition khi đóng/mở camera nhanh
+let frameTimer = null;
+let pythonWatchdog = null;
+let clockInterval = null;
 
 // UI ELEMENTS
 const video = document.getElementById('video');
+const overlayCanvas = document.getElementById('canvas');
+const octx = overlayCanvas?.getContext('2d');
 const scanScreen = document.getElementById('scan-screen');
 const lockScreen = document.getElementById('lock-screen');
 const scanStatusMsg = document.getElementById('scan-status-msg');
@@ -33,11 +39,25 @@ const sctx = sculptorCanvas?.getContext('2d');
 const clockTime = document.getElementById('clock-time');
 const clockDate = document.getElementById('clock-date');
 
+function startClock() {
+    updateClock();
+    if (!clockInterval) {
+        clockInterval = setInterval(updateClock, 1000);
+    }
+}
+
+function stopClock() {
+    if (clockInterval) {
+        clearInterval(clockInterval);
+        clockInterval = null;
+    }
+}
+
 // --- INITIALIZATION ---
 window.addEventListener('DOMContentLoaded', () => {
-    updateClock();
-    setInterval(updateClock, 1000);
+    startClock();
     loadSettings();
+    ipcRenderer.send('get-ai-status');
     
     if (sculptorCanvas) {
         sculptorCanvas.width = 300;
@@ -79,40 +99,327 @@ function updateClock() {
     if (clockDate) clockDate.innerText = now.toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' });
 }
 
-function initCamera(retries = 10, delayMs = 1500) {
-    return new Promise(async (resolve, reject) => {
+function isVirtualCameraLabel(label = '') {
+    return /virtual|phone link|obs|droidcam|iriun|camo|snap camera|manycam|epoccam|ivcam|xsplit|nvidia broadcast|vcam|办公套件|摄像头/i.test(label);
+}
+
+function scoreCameraDevice(device) {
+    const label = device?.label || '';
+    let score = 0;
+    if (isVirtualCameraLabel(label)) score -= 100;
+    if (/\([0-9a-f]{4}:[0-9a-f]{4}\)/i.test(label)) score += 50; // Camera USB/tích hợp thật luôn có VID:PID
+    if (/integrated|user facing|webcam|hd camera|usb|acer|logitech|chicony|realtek|truevision|facetime/i.test(label)) score += 20;
+    return score;
+}
+
+async function getOrderedCameraDevices() {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    const videos = all.filter(d => d.kind === 'videoinput' && d.deviceId);
+    const preferredId = APP_CONFIG?.cameraDeviceId || '';
+    return videos.sort((a, b) => {
+        if (preferredId) {
+            if (a.deviceId === preferredId && b.deviceId !== preferredId) return -1;
+            if (b.deviceId === preferredId && a.deviceId !== preferredId) return 1;
+        }
+        return scoreCameraDevice(b) - scoreCameraDevice(a);
+    });
+}
+
+async function requestCameraStreamWithFallback() {
+    let devices = [];
+    try {
+        devices = await getOrderedCameraDevices();
+    } catch (e) {}
+
+    const constraintCandidates = [];
+    for (const d of devices) {
+        constraintCandidates.push({
+            label: d.label,
+            constraints: { video: { deviceId: { exact: d.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }, audio: false }
+        });
+        constraintCandidates.push({
+            label: d.label,
+            constraints: { video: { deviceId: { exact: d.deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }
+        });
+        constraintCandidates.push({
+            label: d.label,
+            constraints: { video: { deviceId: { exact: d.deviceId } }, audio: false }
+        });
+    }
+    constraintCandidates.push({
+        label: 'default-fallback',
+        constraints: { video: true, audio: false }
+    });
+
+    let lastErr = null;
+    for (const entry of constraintCandidates) {
         try {
-            if (cameraStream) stopCamera();
-            cameraStream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: 24 } });
-            video.srcObject = cameraStream;
-            resolve();
-        } catch (err) { 
-            console.error("CAMERA ERROR", err);
-            if (retries > 0 && isProcessing) {
-                updateUIStatus(`ĐANG THỬ LẠI CAMERA (${retries})...`);
-                setTimeout(() => {
-                    initCamera(retries - 1, delayMs).then(resolve).catch(reject);
-                }, delayMs);
-            } else {
-                updateUIStatus("LỖI TRUY CẬP CAMERA!");
-                showNotification("Lỗi Camera", "Không thể khởi tạo camera. Vui lòng kiểm tra cáp hoặc quyền truy cập (Windows Hello có thể đang chiếm dụng).\n\nChi tiết: " + err.message);
-                reject(err);
+            const stream = await navigator.mediaDevices.getUserMedia(entry.constraints);
+            const activeLabel = stream.getVideoTracks()[0]?.label || entry.label || '';
+            console.log('CAMERA SELECTED:', activeLabel);
+            if (isVirtualCameraLabel(activeLabel)) {
+                ipcRenderer.send('log-renderer-error', `CAMERA WARNING: Falling back to virtual camera "${activeLabel}"`);
+            }
+            return stream;
+        } catch (err) {
+            lastErr = err;
+            if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'NotFoundError')) {
+                throw err;
             }
         }
+    }
+    throw lastErr || new Error('Không thể khởi tạo nguồn video');
+}
+
+function waitForVideoReady(timeoutMs = 5000) {
+    return new Promise((resolve, reject) => {
+        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            resolve();
+            return;
+        }
+        let settled = false;
+        const cleanup = () => {
+            video.removeEventListener('loadedmetadata', onCheck);
+            video.removeEventListener('playing', onCheck);
+            video.removeEventListener('canplay', onCheck);
+            clearInterval(poll);
+            clearTimeout(timer);
+        };
+        const onCheck = () => {
+            if (settled) return;
+            if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+                settled = true;
+                cleanup();
+                resolve();
+            }
+        };
+        const poll = setInterval(onCheck, 80);
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('Timeout chờ khung hình từ camera (videoWidth = 0)'));
+        }, timeoutMs);
+        video.addEventListener('loadedmetadata', onCheck);
+        video.addEventListener('playing', onCheck);
+        video.addEventListener('canplay', onCheck);
     });
+}
+
+function formatCameraErrorMessage(err) {
+    const name = err?.name || '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        return 'Quyền truy cập Camera bị từ chối trong Windows Privacy hoặc Electron.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+        return 'Camera đang bị ứng dụng khác (Windows Hello, Zoom, OBS...) chiếm dụng hoặc phần cứng bận.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        return 'Không tìm thấy thiết bị Camera nào được kết nối.';
+    }
+    if (name === 'OverconstrainedError') {
+        return 'Camera không hỗ trợ độ phân giải/FPS yêu cầu.';
+    }
+    return 'Không thể khởi tạo camera. Vui lòng kiểm tra cáp hoặc quyền truy cập.';
+}
+
+async function initCamera(sessionId = scanSessionId, retries = 5, delayMs = 1000) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const err = new Error('Trình duyệt/Electron không hỗ trợ navigator.mediaDevices.getUserMedia');
+        ipcRenderer.send('log-renderer-error', `CAMERA UNSUPPORTED: ${err.message}`);
+        throw err;
+    }
+
+    while (true) {
+        if (sessionId !== scanSessionId || !isProcessing) {
+            throw new Error('Scan session cancelled');
+        }
+        try {
+            stopCamera();
+            const stream = await requestCameraStreamWithFallback();
+            if (sessionId !== scanSessionId || !isProcessing) {
+                stream.getTracks().forEach(t => t.stop());
+                throw new Error('Scan session cancelled after getUserMedia');
+            }
+            cameraStream = stream;
+            video.srcObject = cameraStream;
+            await video.play().catch(() => {});
+            await waitForVideoReady(5000);
+            if (sessionId !== scanSessionId || !isProcessing) {
+                stopCamera();
+                throw new Error('Scan session cancelled after video ready');
+            }
+            return;
+        } catch (err) {
+            if (sessionId !== scanSessionId || !isProcessing) {
+                stopCamera();
+                throw err;
+            }
+            const errDetail = `${err?.name || 'Error'}: ${err?.message || err}`;
+            console.error('CAMERA ERROR:', errDetail);
+            ipcRenderer.send('log-renderer-error', `CAMERA ERROR (retriesLeft=${retries}): ${errDetail}`);
+
+            if (retries > 0) {
+                updateUIStatus(`ĐANG THỬ LẠI CAMERA (${retries})...`);
+                retries--;
+                await new Promise(r => setTimeout(r, delayMs));
+                continue;
+            }
+            updateUIStatus('LỖI TRUY CẬP CAMERA!');
+            showNotification('Lỗi Camera', `${formatCameraErrorMessage(err)}\n\nChi tiết: ${errDetail}`);
+            throw err;
+        }
+    }
 }
 
 function stopCamera() {
     if (cameraStream) {
-        cameraStream.getTracks().forEach(track => track.stop());
+        try {
+            cameraStream.getTracks().forEach(track => track.stop());
+        } catch (e) {}
         cameraStream = null;
+    }
+    if (video && video.srcObject) {
         video.srcObject = null;
+    }
+}
+
+// --- CAMERA OVERLAY HUD (HIỂN THỊ TRỰC TIẾP TRÊN VIDEO) ---
+function clearCameraOverlay() {
+    if (octx && overlayCanvas) {
+        octx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+    }
+}
+
+function getOverlayColor(result) {
+    if (!result) return '#00f2ff';
+    if (result.status === 'spoofing_detected' || result.status === 'unknown' || result.status === 'duplicate_face') {
+        return '#ff4444';
+    }
+    if (result.status === 'blink_required') return '#ffaa00';
+    if (result.status === 'success' || result.status === 'sculpt_complete') return '#00ff88';
+    return '#00f2ff';
+}
+
+function drawCameraOverlay(result) {
+    if (!overlayCanvas || !octx) return;
+    const cw = overlayCanvas.clientWidth || 600;
+    const ch = overlayCanvas.clientHeight || 450;
+    if (overlayCanvas.width !== cw || overlayCanvas.height !== ch) {
+        overlayCanvas.width = cw;
+        overlayCanvas.height = ch;
+    }
+    octx.clearRect(0, 0, cw, ch);
+
+    if (!result || !result.features) return;
+    const f = result.features;
+    const vw = video.videoWidth || 640;
+    const vh = video.videoHeight || 480;
+
+    // Phép chiếu chuẩn khớp object-fit: cover trên #video (lưu ý frame gửi Python đã mirror sẵn)
+    const scale = Math.max(cw / vw, ch / vh);
+    const drawnW = vw * scale;
+    const drawnH = vh * scale;
+    const offsetX = (cw - drawnW) / 2;
+    const offsetY = (ch - drawnH) / 2;
+    const mapX = (nx) => offsetX + nx * drawnW;
+    const mapY = (ny) => offsetY + ny * drawnH;
+
+    const color = getOverlayColor(result);
+
+    // 1. Vẽ lưới khuôn mặt tinh gọn trực tiếp trên video
+    const drawOverlayPath = (pts, close = false, lw = 1.2, alpha = 0.55) => {
+        if (!pts || pts.length < 2) return;
+        octx.save();
+        octx.strokeStyle = color;
+        octx.globalAlpha = alpha;
+        octx.lineWidth = lw;
+        octx.beginPath();
+        octx.moveTo(mapX(pts[0][0]), mapY(pts[0][1]));
+        for (let i = 1; i < pts.length; i++) {
+            octx.lineTo(mapX(pts[i][0]), mapY(pts[i][1]));
+        }
+        if (close) octx.closePath();
+        octx.stroke();
+        octx.restore();
+    };
+
+    if (f.silhouette) drawOverlayPath(f.silhouette, true, 1.0, 0.35);
+    if (f.left_eye) drawOverlayPath(f.left_eye, true, 1.3, 0.75);
+    if (f.right_eye) drawOverlayPath(f.right_eye, true, 1.3, 0.75);
+    if (f.iris?.left) drawOverlayPath(f.iris.left, true, 1.2, 0.9);
+    if (f.iris?.right) drawOverlayPath(f.iris.right, true, 1.2, 0.9);
+
+    // 2. Vẽ Tech Bounding Box 4 góc quanh khuôn mặt
+    if (Array.isArray(f.bbox) && f.bbox.length === 4) {
+        const bx1 = Math.max(8, mapX(f.bbox[0]));
+        const by1 = Math.max(8, mapY(f.bbox[1]));
+        const bx2 = Math.min(cw - 8, mapX(f.bbox[2]));
+        const by2 = Math.min(ch - 8, mapY(f.bbox[3]));
+        const bw = Math.max(20, bx2 - bx1);
+        const bh = Math.max(20, by2 - by1);
+        const corner = Math.min(26, bw * 0.22, bh * 0.22);
+
+        octx.save();
+        octx.strokeStyle = color;
+        octx.lineWidth = 2.5;
+        octx.shadowBlur = 10;
+        octx.shadowColor = color;
+
+        // Khung mờ toàn vùng mặt
+        octx.globalAlpha = 0.18;
+        octx.strokeRect(bx1, by1, bw, bh);
+
+        // 4 góc ngắm sắc nét
+        octx.globalAlpha = 0.95;
+        octx.beginPath();
+        octx.moveTo(bx1, by1 + corner); octx.lineTo(bx1, by1); octx.lineTo(bx1 + corner, by1);
+        octx.moveTo(bx2 - corner, by1); octx.lineTo(bx2, by1); octx.lineTo(bx2, by1 + corner);
+        octx.moveTo(bx1, by2 - corner); octx.lineTo(bx1, by2); octx.lineTo(bx1 + corner, by2);
+        octx.moveTo(bx2 - corner, by2); octx.lineTo(bx2, by2); octx.lineTo(bx2, by2 - corner);
+        octx.stroke();
+
+        // Nhãn trạng thái phía trên khung mặt
+        let label = '';
+        if (isRegistering) {
+            label = `SCULPTING ${result.progress || 0}%`;
+        } else if (result.status === 'spoofing_detected') {
+            label = 'SPOOF DETECTED';
+        } else if (result.status === 'blink_required') {
+            label = `${(result.match || 'USER').toUpperCase()} • CHỚP MẮT`;
+        } else if (result.status === 'success') {
+            label = `${(result.match || 'USER').toUpperCase()} • ${result.similarity ? result.similarity.toFixed(1) + '%' : 'OK'}`;
+        } else if (result.status === 'unknown') {
+            label = `UNKNOWN • ${result.similarity ? result.similarity.toFixed(1) + '%' : 'DENIED'}`;
+        } else if (result.candidate_valid && result.match) {
+            label = `${result.match.toUpperCase()} • ${(result.similarity || 0).toFixed(1)}%`;
+        } else {
+            label = `SCANNING${result.similarity ? ' • ' + result.similarity.toFixed(1) + '%' : '...'}`;
+        }
+
+        octx.shadowBlur = 0;
+        octx.font = 'bold 12px Orbitron, sans-serif';
+        const textW = octx.measureText(label).width;
+        const padX = 10;
+        const badgeW = textW + padX * 2;
+        const badgeH = 22;
+        const badgeX = Math.max(8, Math.min(cw - badgeW - 8, bx1));
+        const badgeY = by1 > 34 ? by1 - badgeH - 6 : by1 + 6;
+
+        octx.fillStyle = 'rgba(5, 10, 15, 0.82)';
+        octx.fillRect(badgeX, badgeY, badgeW, badgeH);
+        octx.strokeStyle = color;
+        octx.lineWidth = 1;
+        octx.strokeRect(badgeX, badgeY, badgeW, badgeH);
+        octx.fillStyle = color;
+        octx.fillText(label, badgeX + padX, badgeY + 15);
+        octx.restore();
     }
 }
 
 // --- SKETCHING LOGIC V2.3.4 (PRO MASTER) ---
 function drawFaceSketch(result) {
-    if (!result || !result.features) return;
+    if (!sctx || !sculptorCanvas || !result || !result.features) return;
     const f = result.features;
     const alpha = isRegistering ? 1.0 : 0.6;
     const cw = sculptorCanvas.width;
@@ -159,7 +466,7 @@ function drawFaceSketch(result) {
     if (f.right_eye) drawPrecisePath(sctx, f.right_eye, true);
 
     // Vẽ Môi (v4.2.4: Tắt hoàn toàn nếu bị che khuất ở cả 2 chế độ)
-    const isOccluded = (result.occlusion && result.occlusion.mouth) || result.cleanroom_mode;
+    const isOccluded = (f.occlusion && f.occlusion.mouth) || (result.occlusion && result.occlusion.mouth) || result.cleanroom_mode;
     if (f.lips && !isOccluded) {
         drawPrecisePath(sctx, f.lips, true);
     }
@@ -188,10 +495,11 @@ function drawFaceSketch(result) {
 
     if (f.bio) updateBioOverlay(f.bio);
 
-    // Laser Quét
-    const laserY = mapY(result.pitch / 50 + 0.5); // Hiệu chỉnh laser theo pitch chuẩn hóa
+    // Laser Quét (clamp để không bay ra khỏi canvas khi nghiêng đầu)
+    const normPitch = Math.max(0.05, Math.min(0.95, (result.pitch || 0) / 50 + 0.5));
+    const laserY = mapY(normPitch);
     sctx.shadowBlur = 10;
-    sctx.shadowColor = "var(--primary)";
+    sctx.shadowColor = "#00f2ff";
     sctx.fillStyle = "rgba(0, 242, 255, 0.4)";
     sctx.fillRect(0, laserY, cw, 2);
     sctx.shadowBlur = 0;
@@ -229,6 +537,7 @@ function updateLivenessHUD(liveness) {
     const scoreColor = liveness.liveness_score >= 0.5 ? '#00ff88' : liveness.liveness_score >= 0.3 ? '#ffcc00' : '#ff4444';
     const blinkIcon = liveness.blink_ok ? '✅' : '⏳';
     
+    overlay.style.display = 'flex';
     overlay.innerHTML = `
         <div class="bio-stat"><span>LIVE:</span> <span style="color:${scoreColor}; text-shadow: 0 0 5px ${scoreColor}">${Math.round(liveness.liveness_score * 100)}%</span></div>
         <div class="bio-stat"><span>BLINK:</span> <span>${blinkIcon} ${liveness.blink_count || 0}</span></div>
@@ -236,17 +545,41 @@ function updateLivenessHUD(liveness) {
     `;
 }
 
+function hideLivenessHUD() {
+    const overlay = document.getElementById('liveness-overlay');
+    if (overlay) {
+        overlay.style.display = 'none';
+        overlay.innerHTML = '';
+    }
+}
+
 // --- SCANNING SYSTEM ---
 async function startScan(mode, faceName = "") {
+    const mySessionId = ++scanSessionId;
     isProcessing = true;
+    pythonProcessing = false;
     isRegistering = (mode === 'register');
     currentRegisteringName = faceName;
+    currentFPS = 10;
+
+    if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+    if (pythonWatchdog) { clearTimeout(pythonWatchdog); pythonWatchdog = null; }
+    clearInterval(rouletteInterval);
+    rouletteInterval = null;
     
     // Reset UI v4.0 HUD
     scanProgress = 0;
     if (progressBar) progressBar.style.width = '0%';
     if (completionText) completionText.innerText = '0%';
+    const symEl = document.getElementById('symmetry-status');
+    if (symEl) symEl.innerText = 'STANDBY';
+    const pipTag = document.querySelector('.pip-tag');
+    if (pipTag) pipTag.innerText = isRegistering ? '3D RECONSTRUCTION' : 'IDENTITY MATCH';
+
+    clearCameraOverlay();
     if (sctx) sctx.clearRect(0, 0, sculptorCanvas.width, sculptorCanvas.height);
+    if (sculptorCanvas) sculptorCanvas.style.boxShadow = '';
+    hideLivenessHUD();
     
     // Dọn dẹp ảnh đối soát cũ (v4.0.1)
     const oldProfileImg = document.getElementById('profile-match-img');
@@ -256,58 +589,80 @@ async function startScan(mode, faceName = "") {
         oldNameBadge.innerText = "SEARCHING...";
         oldNameBadge.classList.add('searching-blink');
     }
-    scanScreen.classList.remove('matching');
+    scanScreen.classList.remove('matching', 'spoofing-alert', 'blink-prompt');
     
     // FACE ROULETTE INIT (v4.1)
     if (!isRegistering) {
         startFaceRoulette();
     }
     
-    // HUD HUD Mode Toggling
+    // HUD Mode Toggling
     scanScreen.classList.add('active');
     scanScreen.classList.remove('register-mode', 'detect-mode');
     scanScreen.classList.add(isRegistering ? 'register-mode' : 'detect-mode');
     
     lockScreen.classList.remove('active');
-    updateUIStatus(isRegistering ? "KIỂM TRA LUỒNG AI..." : (pythonReady ? "ĐANG QUÉT KHUÔN MẶT..." : "ĐANG KHỞI TẠO AI..."));
-    
-    try {
-        await initCamera();
-        if (isProcessing && pythonReady) triggerNextFrame(100); 
-    } catch (e) {
-        stopScan();
-        return;
-    }
+    updateUIStatus(isRegistering ? "ĐANG MỞ CAMERA..." : (pythonReady ? "ĐANG MỞ CAMERA..." : "ĐANG KHỞI ĐỘNG CAMERA & AI..."));
 
-    // --- OPTIMIZATION v4.5.0 ---
+    // Đánh thức AI Engine song song trong lúc mở phần cứng camera
+    ipcRenderer.send('reset-scan');
     ipcRenderer.send('start-scanning');
+    ipcRenderer.send('get-ai-status');
     document.body.classList.add('performance-mode');
-    
+
     // Tự động dừng quét sau 60 giây để bảo vệ CPU (v4.5.0)
     clearTimeout(scanTimeout);
     scanTimeout = setTimeout(() => {
-        if (isProcessing) {
+        if (isProcessing && scanSessionId === mySessionId) {
             stopScan();
             showNotification("HẾT THỜI GIAN", "Hệ thống tự động dừng quét khuôn mặt để tiết kiệm năng lượng.");
         }
     }, 60000);
+    
+    try {
+        await initCamera(mySessionId);
+        if (mySessionId !== scanSessionId || !isProcessing) return;
+        updateUIStatus(pythonReady ? (isRegistering ? "ĐANG PHÁC THẢO..." : "ĐANG QUÉT KHUÔN MẶT...") : "ĐANG KHỞI TẠO AI...");
+        if (pythonReady) triggerNextFrame(50);
+    } catch (e) {
+        if (mySessionId === scanSessionId && isProcessing) {
+            stopScan();
+        }
+    }
 }
 
 function stopScan() {
+    scanSessionId++;
     isProcessing = false;
-    stopCamera(); 
-    
+    pythonProcessing = false;
+
+    if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+    if (pythonWatchdog) { clearTimeout(pythonWatchdog); pythonWatchdog = null; }
     clearInterval(rouletteInterval);
     rouletteInterval = null;
+    clearTimeout(scanTimeout);
+    scanTimeout = null;
+
+    stopCamera();
     
-    scanScreen.classList.remove('active', 'register-mode', 'detect-mode', 'matching');
+    scanScreen.classList.remove('active', 'register-mode', 'detect-mode', 'matching', 'spoofing-alert', 'blink-prompt');
     lockScreen.classList.add('active');
-    if (sctx) sctx.clearRect(0, 0, sculptorCanvas.width, sculptorCanvas.height);
+    clearCameraOverlay();
+    if (sctx && sculptorCanvas) sctx.clearRect(0, 0, sculptorCanvas.width, sculptorCanvas.height);
+    if (sculptorCanvas) sculptorCanvas.style.boxShadow = '';
+    hideLivenessHUD();
+
+    // Giải phóng bộ nhớ tạm canvas & ảnh
+    if (sharedScanCanvas) {
+        sharedScanCanvas.width = 0;
+        sharedScanCanvas.height = 0;
+    }
+    profilePool = [];
 
     // --- OPTIMIZATION v4.5.0 ---
+    ipcRenderer.send('reset-scan');
     ipcRenderer.send('stop-scanning');
     document.body.classList.remove('performance-mode');
-    clearTimeout(scanTimeout);
 }
 
 // --- FACE ROULETTE ENGINE v4.1 ---
@@ -372,8 +727,10 @@ function triggerNextFrame(delay = -1) {
     
     // Nếu delay không được set thủ công, dùng FPS linh hoạt (v4.2.0)
     const finalDelay = delay > 0 ? delay : (1000 / currentFPS);
+    if (frameTimer) clearTimeout(frameTimer);
     
-    setTimeout(() => {
+    frameTimer = setTimeout(() => {
+        frameTimer = null;
         if (isProcessing && !pythonProcessing) sendFrameToPython();
     }, finalDelay);
 }
@@ -383,20 +740,32 @@ let sharedScanCanvas = null;
 let sharedScanCtx = null;
 
 function sendFrameToPython() {
-    if (!video.videoWidth) return;
+    if (!isProcessing || !pythonReady) return;
+    if (!video || !video.videoWidth || !video.videoHeight || video.readyState < 2) {
+        // Không được return im lặng gây deadlock: lên lịch thử lại cho tới khi camera có frame
+        triggerNextFrame(150);
+        return;
+    }
     pythonProcessing = true;
+    if (pythonWatchdog) clearTimeout(pythonWatchdog);
+    pythonWatchdog = setTimeout(() => {
+        if (isProcessing && pythonProcessing) {
+            pythonProcessing = false;
+            triggerNextFrame(200);
+        }
+    }, 8000);
     
     const targetWidth = 640;
     const scale = targetWidth / video.videoWidth;
-    const targetHeight = video.videoHeight * scale;
+    const targetHeight = Math.round(video.videoHeight * scale);
     
     if (!sharedScanCanvas) {
         sharedScanCanvas = document.createElement('canvas');
         sharedScanCtx = sharedScanCanvas.getContext('2d', { willReadFrequently: true });
     }
     
-    // Cập nhật lại kích thước phòng trường hợp video source đổi (hiếm gặp)
-    if (sharedScanCanvas.width !== targetWidth) {
+    // Cập nhật lại kích thước nếu thay đổi
+    if (sharedScanCanvas.width !== targetWidth || sharedScanCanvas.height !== targetHeight) {
         sharedScanCanvas.width = targetWidth; 
         sharedScanCanvas.height = targetHeight;
     }
@@ -416,8 +785,29 @@ function sendFrameToPython() {
     });
 }
 
+ipcRenderer.on('python-status', (event, { ready }) => {
+    pythonReady = !!ready;
+    if (pythonReady && isProcessing) {
+        updateUIStatus(isRegistering ? "ĐANG PHÁC THẢO..." : "ĐANG QUÉT KHUÔN MẶT...");
+        if (!pythonProcessing) triggerNextFrame(50);
+    }
+});
+
 ipcRenderer.on('python-result', (event, result) => {
     pythonProcessing = false;
+    if (pythonWatchdog) {
+        clearTimeout(pythonWatchdog);
+        pythonWatchdog = null;
+    }
+
+    if (!result) {
+        if (isProcessing) triggerNextFrame();
+        return;
+    }
+
+    if (result.status === "reset_ok" || result.status === "shutdown_ok") {
+        return;
+    }
 
     if (result.status === "READY") {
         pythonReady = true;
@@ -428,16 +818,39 @@ ipcRenderer.on('python-result', (event, result) => {
         return;
     }
 
+    // Xử lý no_face ở ngoài if (result.success) vì Python trả success: false
+    if (result.status === "no_face") {
+        currentFPS = 5;
+        clearCameraOverlay();
+        if (sctx && sculptorCanvas) sctx.clearRect(0, 0, sculptorCanvas.width, sculptorCanvas.height);
+        scanScreen.classList.remove('spoofing-alert', 'blink-prompt');
+        const symEl = document.getElementById('symmetry-status');
+        if (symEl) symEl.innerText = 'NO FACE';
+        if (!isRegistering) {
+            if (progressBar) progressBar.style.width = '0%';
+            if (completionText) completionText.innerText = '0%';
+        }
+        updateUIStatus("KHÔNG TÌM THẤY KHUÔN MẶT — HÃY NHÌN VÀO CAMERA");
+        if (isProcessing) triggerNextFrame();
+        return;
+    }
+
     if (isProcessing) triggerNextFrame(); // Dùng Dynamic Delay mặc định (v4.2.0)
     
     if (result.success) {
-        if (result.features) drawFaceSketch(result);
+        if (result.features) {
+            drawCameraOverlay(result);
+            if (isRegistering) drawFaceSketch(result);
+        }
+
+        const symEl = document.getElementById('symmetry-status');
+        if (symEl && typeof result.pitch === 'number') {
+            symEl.innerText = Math.abs(result.pitch) < 12 ? 'CENTERED' : 'ADJUST HEAD';
+        }
 
         // --- DYNAMIC AI TURBO MODE v4.2.0 + ANTI-SPOOFING v6.0 ---
-        if (result.match || result.status === "verifying" || result.status === "blink_required") {
+        if (result.candidate_valid || result.status === "verifying" || result.status === "blink_required") {
             currentFPS = 24; 
-        } else if (result.status === "no_face") {
-            currentFPS = 5;
         } else if (result.status === "spoofing_detected") {
             currentFPS = 5; // Giảm FPS khi phát hiện spoofing
         } else {
@@ -445,20 +858,20 @@ ipcRenderer.on('python-result', (event, result) => {
         }
 
         // --- LIVENESS HUD UPDATE v6.0 ---
-        if (result.liveness) {
+        if (result.liveness && !isRegistering) {
             updateLivenessHUD(result.liveness);
         }
 
         if (result.status === "sculpting") {
             scanProgress = result.progress || 0;
-            progressBar.style.width = `${scanProgress}%`;
-            completionText.innerText = `${scanProgress}%`;
+            if (progressBar) progressBar.style.width = `${scanProgress}%`;
+            if (completionText) completionText.innerText = `${scanProgress}%`;
             
             let statusPrefix = "";
             if (result.cleanroom_mode) statusPrefix = "[PHÒNG SẠCH - OPTICS v5.0] ";
             else if (result.mask_detected) statusPrefix = "[CHẾ ĐỘ CHE KHUẤT] ";
             
-            updateUIStatus(statusPrefix + (isRegistering ? `ĐANG PHÁC THẢO: ${scanProgress}%` : "ĐANG ĐỐI SOÁT..."));
+            updateUIStatus(statusPrefix + (isRegistering ? `ĐANG PHÁC THẢO: ${scanProgress}%` : "ĐANG ĐỊNH VỊ KHUÔN MẶT..."));
             scanScreen.classList.remove('spoofing-alert', 'blink-prompt');
         } else if (result.status === "spoofing_detected") {
             // --- ANTI-SPOOFING: PHÁT HIỆN GIẢ MẠO v6.0 ---
@@ -468,9 +881,6 @@ ipcRenderer.on('python-result', (event, result) => {
             
             if (progressBar) progressBar.style.width = '0%';
             if (completionText) completionText.innerText = '⚠️';
-            
-            const canvas = document.getElementById('sculptor-canvas');
-            if (canvas) canvas.style.boxShadow = "0 0 30px rgba(255, 0, 0, 0.8)";
             
             // Reset roulette
             if (rouletteInterval) {
@@ -506,17 +916,14 @@ ipcRenderer.on('python-result', (event, result) => {
                 }
                 scanScreen.classList.add('matching');
             }
-            
-            const canvas = document.getElementById('sculptor-canvas');
-            if (canvas) canvas.style.boxShadow = "0 0 25px rgba(255, 200, 0, 0.6)";
         } else if (result.status === "verifying") {
             updateUIStatus(result.detail || "ĐANG XÁC THỰC BẢO MẬT...");
             if (progressBar) progressBar.style.width = (result.progress || 0) + '%';
             if (completionText) completionText.innerText = (result.progress || 0) + '%';
             scanScreen.classList.remove('spoofing-alert', 'blink-prompt');
             
-            // PROFILE VISION DISPLAY (v4.0 HUD)
-            if (result.profile_img && (result.progress || 0) > 30) {
+            // Chỉ hiển thị danh tính khi ứng viên thực sự đạt ngưỡng hợp lệ (tránh nhận nhầm người lạ)
+            if (result.candidate_valid && result.match && result.profile_img) {
                 if (rouletteInterval) {
                     clearInterval(rouletteInterval);
                     rouletteInterval = null;
@@ -524,23 +931,36 @@ ipcRenderer.on('python-result', (event, result) => {
                 
                 const imgEl = document.getElementById('profile-match-img');
                 const badge = document.getElementById('match-name-badge');
-                if (imgEl && result.profile_img) imgEl.src = `data:image/jpeg;base64,${result.profile_img}`;
+                if (imgEl) imgEl.src = `data:image/jpeg;base64,${result.profile_img}`;
                 if (badge) {
-                    badge.innerText = result.match ? result.match.toUpperCase() : "MASTER";
+                    badge.innerText = result.match.toUpperCase();
                     badge.classList.remove('searching-blink');
                 }
                 scanScreen.classList.add('matching');
+            } else {
+                if (scanScreen.classList.contains('matching')) {
+                    scanScreen.classList.remove('matching');
+                    const badge = document.getElementById('match-name-badge');
+                    if (badge) {
+                        badge.innerText = "SEARCHING...";
+                        badge.classList.add('searching-blink');
+                    }
+                    if (isProcessing && !isRegistering && !rouletteInterval) startFaceRoulette();
+                }
             }
-
-            const canvas = document.getElementById('sculptor-canvas');
-            if (canvas) canvas.style.boxShadow = "0 0 20px rgba(0, 242, 255, 0.4)";
         } else if (result.status === "sculpt_complete") {
             showNotification("ĐĂNG KÝ THÀNH CÔNG", "Dữ liệu khuôn mặt đã được lưu trữ an toàn.");
             stopScan();
         } else if (result.status === "success" || result.status === "unknown") {
             scanScreen.classList.remove('spoofing-alert', 'blink-prompt');
             if (result.status === "success") {
+                scanSessionId++;
                 isProcessing = false;
+                if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+                if (pythonWatchdog) { clearTimeout(pythonWatchdog); pythonWatchdog = null; }
+                clearTimeout(scanTimeout);
+                clearInterval(rouletteInterval);
+                rouletteInterval = null;
                 stopCamera();
                 const welcomeName = result.match ? result.match.toUpperCase() : "MASTER";
                 const isStrict = result.security_level === "STRICT";
@@ -549,6 +969,17 @@ ipcRenderer.on('python-result', (event, result) => {
                 
                 updateUIStatus(`XIN CHÀO: ${welcomeName}!`);
                 if (progressBar) progressBar.style.width = '100%';
+                if (completionText) completionText.innerText = '100%';
+                if (symEl) symEl.innerText = 'VERIFIED';
+
+                const imgEl = document.getElementById('profile-match-img');
+                const badge = document.getElementById('match-name-badge');
+                if (imgEl && result.profile_img) imgEl.src = `data:image/jpeg;base64,${result.profile_img}`;
+                if (badge) {
+                    badge.innerText = welcomeName;
+                    badge.classList.remove('searching-blink');
+                }
+                scanScreen.classList.add('matching');
                 
                 const livenessMsg = result.liveness ? ` | Liveness: ${Math.round((result.liveness.liveness_score || 0) * 100)}%` : '';
                 showNotification(
@@ -561,7 +992,7 @@ ipcRenderer.on('python-result', (event, result) => {
                     closeModal('notification-modal');
                 }, 1800);
             } else {
-                updateUIStatus(result.occlusion ? "KẾT QUẢ KHÔNG ĐỦ TIN CẬY - VUI LÒNG THÁO MẶT NẠ" : "KHÔNG XÁC ĐỊNH - TỪ CHỐI");
+                updateUIStatus(result.occlusion ? "KẾT QUẢ KHÔNG ĐỦ TIN CẬY - VUI LÒNG THÁO MẶT NẠ" : (result.detail || "KHÔNG XÁC ĐỊNH - TỪ CHỐI"));
                 if (progressBar) progressBar.style.width = '0%';
                 if (completionText) completionText.innerText = '0%';
                 
@@ -575,9 +1006,6 @@ ipcRenderer.on('python-result', (event, result) => {
                     }
                     if (isProcessing && !isRegistering) startFaceRoulette();
                 }
-
-                const canvas = document.getElementById('sculptor-canvas');
-                if (canvas) canvas.style.boxShadow = "0 0 25px rgba(255, 0, 0, 0.6)";
             }
         }
     } else {
@@ -652,6 +1080,24 @@ document.getElementById('save-face-btn').addEventListener('click', () => {
     startScan('register', name); 
 });
 
+async function populateCameraDropdown() {
+    const selectEl = document.getElementById('camera-device-select');
+    if (!selectEl || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+        const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+        selectEl.innerHTML = '<option value="">Tự động (Ưu tiên Camera thật)</option>';
+        devices.forEach((d, idx) => {
+            const opt = document.createElement('option');
+            opt.value = d.deviceId;
+            const rawLabel = d.label || `Camera #${idx + 1}`;
+            const tag = isVirtualCameraLabel(rawLabel) ? '[Camera ảo]' : '[Camera thật]';
+            opt.textContent = `${tag} ${rawLabel}`;
+            selectEl.appendChild(opt);
+        });
+        selectEl.value = APP_CONFIG?.cameraDeviceId || '';
+    } catch (e) {}
+}
+
 function loadAndShowFaceList() {
     const list = document.getElementById('face-list');
     list.innerHTML = "";
@@ -662,6 +1108,7 @@ function loadAndShowFaceList() {
         item.innerHTML = `<span>${f.name}</span><button class="delete-btn" onclick="askDeleteFace('${f.id}')">Xóa</button>`;
         list.appendChild(item);
     });
+    populateCameraDropdown();
     openModal('management-modal');
 }
 
@@ -670,12 +1117,14 @@ function saveAdvancedSettings() {
     const newSecret = document.getElementById('new-secret-pass').value;
     const autoLockTimer = parseInt(document.getElementById('auto-lock-timer').value, 10);
     const ecoCheckbox = document.getElementById('eco-mode-toggle');
+    const cameraSelect = document.getElementById('camera-device-select');
     
     const updates = {};
     if (newAdmin) updates.adminPass = newAdmin;
     if (newSecret) updates.secretPass = newSecret;
     updates.autoLockTimer = autoLockTimer;
     if (ecoCheckbox) updates.ecoMode = ecoCheckbox.checked;
+    if (cameraSelect) updates.cameraDeviceId = cameraSelect.value || '';
     
     if (Object.keys(updates).length > 0) {
         ipcRenderer.send('update-config', updates);
@@ -741,6 +1190,10 @@ ipcRenderer.on('user-data-path', (event, p, config) => {
             const ecoCheckbox = document.getElementById('eco-mode-toggle');
             if (ecoCheckbox) ecoCheckbox.checked = config.ecoMode;
         }
+        if (config.cameraDeviceId !== undefined) {
+            const cameraSelect = document.getElementById('camera-device-select');
+            if (cameraSelect) cameraSelect.value = config.cameraDeviceId;
+        }
     }
 });
 
@@ -755,6 +1208,7 @@ ipcRenderer.on('request-exit-pass', () => {
 ipcRenderer.on('app-locked', () => { 
     isLocked = true; 
     document.body.classList.remove('app-unlocked');
+    startClock();
     stopScan(); // DỌN DẸP TOÀN BỘ TRẠNG THÁI QUÉT (v2.3.4.8)
     if (progressBar) progressBar.style.width = '0%';
     if (completionText) completionText.innerText = '0%';
@@ -765,6 +1219,7 @@ ipcRenderer.on('app-locked', () => {
 ipcRenderer.on('app-unlocked', () => { 
     isLocked = false; 
     document.body.classList.add('app-unlocked');
+    stopClock();
     stopScan();
     lockScreen.classList.remove('active'); 
 });
@@ -855,6 +1310,3 @@ document.getElementById('clear-history-btn')?.addEventListener('click', () => {
     ipcRenderer.send('clear-unlock-history');
     document.getElementById('history-list').innerHTML = "<p>Đã xóa trắng lịch sử.</p>";
 });
-
-// Event listener cho nút save settings được bind theo HTML id (v4.1.0)
-document.getElementById('save-settings-btn')?.addEventListener('click', saveAdvancedSettings);

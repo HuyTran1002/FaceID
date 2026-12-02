@@ -1,9 +1,9 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, screen, globalShortcut, Notification, powerSaveBlocker, powerMonitor } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, globalShortcut, Notification, powerSaveBlocker, powerMonitor, session } = require('electron');
 
-// Chế độ Tương thích Tuyệt đối (v1.1.32) - Khôi phục Camera & Ổn định UI
-// app.commandLine.appendSwitch('disable-gpu');
+// Tắt GPU compositing để giảm ~300MB RAM GPU/Video khi chạy nền (vẫn giữ software rasterizer cho video/canvas)
+app.commandLine.appendSwitch('disable-gpu');
 // app.commandLine.appendSwitch('disable-software-rasterizer');
-// app.commandLine.appendSwitch('disable-gpu-compositing');
+app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache'); // Tránh lỗi Access Denied khi tạo cache (v4.5.1)
 
@@ -25,6 +25,8 @@ let pythonExit = false;
 let keyGuardProcess = null;
 let psBlockerId = null; // Quản lý ID Tiết kiệm năng lượng (v4.2.0)
 let isAiReady = false; // Trạng thái AI Engine đã nạp xong chưa (v6.3.1)
+let isScanning = false; // Cờ đang quét tích cực để không bị READY hạ nhầm priority
+let aiHibernateTimer = null; // Bộ đếm tắt AI khi chạy nền (Plan 1A)
 let currentSidecarPriority = null; // Cache mức ưu tiên hiện tại
 
 // --- TRÌNH XỬ LÝ LỖI TOÀN CỤC (v4.2.6) ---
@@ -398,7 +400,8 @@ let config = {
     adminPass: '8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92',
     secretPass: '983637e6f854ca68c8b677a83d7249b0eb23e3e0ff4864115e5899982759e51c',
     autoLockTimer: 0,
-    ecoMode: true
+    ecoMode: true,
+    cameraDeviceId: ''
 };
 
 function loadConfig() {
@@ -452,8 +455,77 @@ if (!gotTheLock) {
 let pyshell = null; // Standard Mode
 let pyProcess = null; // EXE Packaged Mode
 
+function getAiEnv() {
+    return {
+        ...process.env,
+        PYTHONUNBUFFERED: "1",
+        OPENBLAS_NUM_THREADS: "1",
+        OMP_NUM_THREADS: "1",
+        MKL_NUM_THREADS: "1",
+        NUMEXPR_NUM_THREADS: "1"
+    };
+}
+
+function sendToAi(payload) {
+    try {
+        if (app.isPackaged && pyProcess && !pyProcess.killed && pyProcess.stdin && pyProcess.stdin.writable) {
+            pyProcess.stdin.write(JSON.stringify(payload) + '\n');
+            return true;
+        }
+        if (pyshell && pyshell.childProcess && !pyshell.childProcess.killed) {
+            pyshell.send(payload);
+            return true;
+        }
+    } catch (e) {
+        logToFile('AI STDIN WRITE ERR: ' + e.message);
+    }
+    return false;
+}
+
+function shutdownPython() {
+    pythonExit = true;
+    isAiReady = false;
+    currentSidecarPriority = null;
+
+    if (pyProcess) {
+        const proc = pyProcess;
+        pyProcess = null;
+        try {
+            if (!proc.killed && proc.stdin && proc.stdin.writable) {
+                proc.stdin.write(JSON.stringify({ mode: 'shutdown' }) + '\n');
+            }
+        } catch (e) {}
+        setTimeout(() => {
+            try { if (!proc.killed) proc.kill(); } catch (e) {}
+        }, 500);
+    }
+
+    if (pyshell) {
+        const ps = pyshell;
+        pyshell = null;
+        try { ps.send({ mode: 'shutdown' }); } catch (e) {}
+        setTimeout(() => {
+            try {
+                if (ps.childProcess && !ps.childProcess.killed) ps.childProcess.kill();
+                else ps.kill();
+            } catch (e) {}
+        }, 500);
+    }
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('python-status', { ready: false });
+    }
+    logToFile("AI Engine hibernated (0 MB RAM in background).");
+}
+
 function initPython() {
     try {
+        if ((app.isPackaged && pyProcess && !pyProcess.killed) ||
+            (!app.isPackaged && pyshell && pyshell.childProcess && !pyshell.childProcess.killed)) {
+            return;
+        }
+        pythonExit = false;
+
         if (app.isPackaged) {
             // PROD - Run from bundled Executable
             const exePath = path.join(process.resourcesPath, 'python_core', 'WinBiometricRuntime', 'WinBiometricRuntime.exe');
@@ -461,50 +533,65 @@ function initPython() {
             
             if (fs.existsSync(exePath)) {
                 logToFile("AI EXE Found. Spawning process...");
-                pyProcess = spawn(exePath, [], {
+                const proc = spawn(exePath, [], {
                     stdio: ['pipe', 'pipe', 'pipe'],
                     windowsHide: true,
-                    env: { ...process.env, PYTHONUNBUFFERED: "1" }
+                    env: getAiEnv()
                 });
+                pyProcess = proc;
 
                 const rl = readline.createInterface({
-                    input: pyProcess.stdout,
+                    input: proc.stdout,
                     terminal: false
                 });
 
                 rl.on('line', (line) => {
+                    if (pyProcess !== proc) return;
                     if (line.trim()) {
                         try {
                             const result = JSON.parse(line);
                             if (result.status === "READY") {
                                 isAiReady = true;
                                 logToFile("AI ENGINE SIGNALED READY.");
-                                // Sau khi AI nạp xong, nếu đang khóa và không quét thì mới hạ về idle
-                                if (isLocked) {
+                                if (isScanning) {
+                                    setSidecarPriority('high');
+                                } else if (isLocked) {
                                     setSidecarPriority('idle');
                                 }
+                                if (mainWindow && !mainWindow.isDestroyed()) {
+                                    mainWindow.webContents.send('python-status', { ready: true });
+                                }
                             }
-                            if (mainWindow) mainWindow.webContents.send('python-result', result);
+                            if (mainWindow && !mainWindow.isDestroyed()) {
+                                mainWindow.webContents.send('python-result', result);
+                            }
                         } catch (e) {
                             logToFile('AI JSON PARSE ERR: ' + line);
                         }
                     }
                 });
 
-                pyProcess.on('error', (err) => {
+                proc.on('error', (err) => {
+                    if (pyProcess !== proc) return;
                     logToFile('AI SPAWN ERROR: ' + err.message);
                 });
 
-                pyProcess.on('exit', (code) => {
+                proc.on('exit', (code) => {
+                    if (pyProcess !== proc) return;
+                    pyProcess = null;
                     isAiReady = false;
                     currentSidecarPriority = null;
+                    if (mainWindow && !mainWindow.isDestroyed()) {
+                        mainWindow.webContents.send('python-status', { ready: false });
+                    }
                     if (isLocked && !pythonExit) {
                         logToFile(`AI ENGINE KILLED (Code: ${code})! Restarting AI...`);
                         setTimeout(initPython, 1000); // Tự động hồi sinh AI (v4.3.1)
                     }
                 });
 
-                pyProcess.stderr.on('data', (data) => {
+                proc.stderr.on('data', (data) => {
+                    if (pyProcess !== proc) return;
                     logToFile('AI STDERR: ' + data.toString());
                 });
 
@@ -515,39 +602,77 @@ function initPython() {
         }
         
         // DEV - Run from .venv source
-        // console.log("Khởi động Development AI Core (Script)...");
         const pyOptions = {
             mode: 'json',
             pythonPath: path.join(__dirname, '.venv', 'Scripts', 'python.exe'), 
             pythonOptions: ['-u'], 
-            scriptPath: __dirname
+            scriptPath: __dirname,
+            env: getAiEnv()
         };
-        pyshell = new PythonShell('face_logic.py', pyOptions);
+        const ps = new PythonShell('face_logic.py', pyOptions);
+        pyshell = ps;
         
-        pyshell.on('message', (message) => {
+        ps.on('message', (message) => {
+            if (pyshell !== ps) return;
             console.log('[AI OUTPUT]:', message); // LOG TO TERMINAL v2.1.3
             if (message && message.status === "READY") {
                 isAiReady = true;
                 logToFile("AI ENGINE SIGNALED READY (DEV).");
-                if (isLocked) {
+                if (isScanning) {
+                    setSidecarPriority('high');
+                } else if (isLocked) {
                     setSidecarPriority('idle');
                 }
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('python-status', { ready: true });
+                }
             }
-            if (mainWindow) mainWindow.webContents.send('python-result', message);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('python-result', message);
+            }
         });
-        pyshell.on('stderr', (stderr) => console.log('AI DEV DEBUG:', stderr));
-        pyshell.on('error', (err) => console.error('AI DEV ERROR:', err));
+        ps.on('stderr', (stderr) => {
+            if (pyshell !== ps) return;
+            console.log('AI DEV DEBUG:', stderr);
+        });
+        ps.on('error', (err) => {
+            if (pyshell !== ps) return;
+            console.error('AI DEV ERROR:', err);
+        });
+        ps.on('close', () => {
+            if (pyshell !== ps) return;
+            pyshell = null;
+            isAiReady = false;
+            currentSidecarPriority = null;
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('python-status', { ready: false });
+            }
+            if (isLocked && !pythonExit) {
+                logToFile('AI DEV PROCESS EXITED! Restarting AI...');
+                setTimeout(initPython, 1000);
+            }
+        });
         
     } catch (e) {
         logToFile("Failed to init AI Engine: " + e.message);
     }
 }
 
-// Hệ thống ghi log ra tệp để chẩn đoán bản Build (v2.8.7)
+// Hệ thống ghi log ra tệp có xoay vòng tối đa 2MB (v2.8.7 + v6.4)
 function logToFile(msg) {
-    const logPath = path.join(app.getPath('userData'), 'debug_log.txt');
-    const timestamp = new Date().toISOString();
-    fs.appendFileSync(logPath, `[${timestamp}] ${msg}\n`);
+    try {
+        const logPath = path.join(app.getPath('userData'), 'debug_log.txt');
+        const oldLogPath = path.join(app.getPath('userData'), 'debug_log.old.txt');
+        if (fs.existsSync(logPath)) {
+            const stat = fs.statSync(logPath);
+            if (stat.size > 2 * 1024 * 1024) {
+                try { if (fs.existsSync(oldLogPath)) fs.unlinkSync(oldLogPath); } catch (e) {}
+                fs.renameSync(logPath, oldLogPath);
+            }
+        }
+        const timestamp = new Date().toISOString();
+        fs.appendFileSync(logPath, `[${timestamp}] ${msg}\n`);
+    } catch (e) {}
 }
 
 let shieldWindows = [];
@@ -606,7 +731,7 @@ function createWindow() {
         webPreferences: {
             nodeIntegration: true,
             contextIsolation: false,
-            backgroundThrottling: false
+            backgroundThrottling: true
         },
         icon: path.join(__dirname, 'assets/icon.png')
     });
@@ -653,6 +778,11 @@ function createTray() {
 
 function lockApp() {
     isLocked = true;
+    isScanning = false;
+    if (aiHibernateTimer) {
+        clearTimeout(aiHibernateTimer);
+        aiHibernateTimer = null;
+    }
     try { createShields(); } catch (e) {}
     
     // Ghi nhớ trạng thái khóa cho Watchdog và Hồi sinh (v4.4.0)
@@ -666,10 +796,11 @@ function lockApp() {
     mainWindow.setKiosk(true);
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
 
+    // Đánh thức AI Engine nếu đang ngủ đông ở nền
+    initPython();
+
     // Khóa phím qua Python (Windows key, etc)
-    const lockData = { mode: 'lock_keys' };
-    if (app.isPackaged && pyProcess && !pyProcess.killed) pyProcess.stdin.write(JSON.stringify(lockData) + '\n');
-    else if (pyshell) pyshell.send(lockData);
+    sendToAi({ mode: 'lock_keys' });
 
     // Chặn các phím thoát hiểm qua Sidecar (v3.1.5)
     manageKeyGuard(true);
@@ -694,11 +825,15 @@ function lockApp() {
     // Nếu đang boot, giữ ở 'normal' để Windows cấp đủ CPU cho AI nạp nhanh nhất!
     setSidecarPriority(isAiReady ? 'idle' : 'normal');
 
-    mainWindow.webContents.send('app-locked');
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('python-status', { ready: isAiReady });
+        mainWindow.webContents.send('app-locked');
+    }
 }
 
 function unlockApp() {
     isLocked = false;
+    isScanning = false;
     try { destroyShields(); } catch (e) {}
     
     // Ghi nhớ trạng thái mở cho Watchdog và Hồi sinh (v4.4.0)
@@ -714,9 +849,7 @@ function unlockApp() {
     mainWindow.hide();
 
     // Mở khóa phím qua Python
-    const unlockData = { mode: 'unlock_keys' };
-    if (app.isPackaged && pyProcess && !pyProcess.killed) pyProcess.stdin.write(JSON.stringify(unlockData) + '\n');
-    else if (pyshell) pyshell.send(unlockData);
+    sendToAi({ mode: 'unlock_keys' });
     
     try { globalShortcut.unregister('Alt+Tab'); } catch (e) {}
     try { globalShortcut.unregister('CommandOrControl+Esc'); } catch (e) {}
@@ -735,10 +868,37 @@ function unlockApp() {
     // Hạ mức ưu tiên: Cho AI ngủ đông để nhường máy cho việc khác (v4.2.0)
     setSidecarPriority('idle');
 
-    mainWindow.webContents.send('app-unlocked');
+    // Plan 1A: Sau 15 giây ở trạng thái mở khóa chạy nền, tắt hẳn AI Engine để giải phóng ~230MB WS / ~800MB+ Private RAM
+    if (aiHibernateTimer) clearTimeout(aiHibernateTimer);
+    aiHibernateTimer = setTimeout(() => {
+        aiHibernateTimer = null;
+        if (!isLocked && !isScanning) {
+            shutdownPython();
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.session.clearCache().catch(() => {});
+            }
+        }
+    }, 15000);
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('app-unlocked');
+    }
 }
 
 app.whenReady().then(() => {
+    // Cấp quyền Camera/Media trên defaultSession trước khi tạo BrowserWindow
+    session.defaultSession.setPermissionCheckHandler((webContents, permission) => {
+        if (permission === 'media' || permission === 'camera' || permission === 'videoCapture') return true;
+        return false;
+    });
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+        if (permission === 'media' || permission === 'camera' || permission === 'videoCapture') {
+            return callback(true);
+        }
+        logToFile(`Permission denied: ${permission}`);
+        callback(false);
+    });
+
     // --- KHÔI PHỤC & ƯU TIÊN PHÍM TẮT HỆ THỐNG (v4.4.2) ---
     const registerShortcut = (keys, action, name) => {
         try {
@@ -801,7 +961,6 @@ app.whenReady().then(() => {
     compileUpdater();
     createWindow();
     createTray();
-    initPython(); 
     
     // Khởi động module theo dõi Treo máy (v4.1.1)
     setInterval(() => {
@@ -920,8 +1079,14 @@ ipcMain.on('update-config', (event, newConfig) => {
     event.reply('config-updated', { success: true });
 });
 
-// --- IPC ĐIỀU PHỐI ƯU TIÊN AI (v4.5.0) ---
+// --- IPC ĐIỀU PHỐI ƯU TIÊN AI (v4.5.0 + Plan 1A) ---
 ipcMain.on('start-scanning', () => {
+    isScanning = true;
+    if (aiHibernateTimer) {
+        clearTimeout(aiHibernateTimer);
+        aiHibernateTimer = null;
+    }
+    initPython();
     setSidecarPriority('high');
     if (psBlockerId === null) {
         psBlockerId = powerSaveBlocker.start('prevent-display-sleep');
@@ -930,6 +1095,7 @@ ipcMain.on('start-scanning', () => {
 });
 
 ipcMain.on('stop-scanning', () => {
+    isScanning = false;
     if (isLocked) {
         setSidecarPriority('idle');
         if (config.ecoMode && psBlockerId !== null) {
@@ -945,6 +1111,18 @@ ipcMain.on('stop-scanning', () => {
             logToFile(`PowerSaveBlocker stopped (Unlocked)`);
         }
     }
+});
+
+ipcMain.on('reset-scan', () => {
+    sendToAi({ mode: 'reset_scan' });
+});
+
+ipcMain.on('get-ai-status', (event) => {
+    event.reply('python-status', { ready: isAiReady });
+});
+
+ipcMain.on('log-renderer-error', (event, msg) => {
+    logToFile(`[RENDERER] ${msg}`);
 });
 
 ipcMain.on('update-settings', (event, { newAdminPass, newSecretPass }) => {
@@ -967,9 +1145,11 @@ ipcMain.on('verify-password', (event, { password, type }) => {
 ipcMain.on('exit-app-verified', () => {
     setTaskManagerPolicy(false); // Khôi phục Task Manager trước khi thoát (v6.1.0)
     isLocked = false;
+    isScanning = false;
+    if (aiHibernateTimer) { clearTimeout(aiHibernateTimer); aiHibernateTimer = null; }
     manageKeyGuard(false);
     globalShortcut.unregisterAll();
-    if (pyProcess) pyProcess.kill();
+    shutdownPython();
     app.exit(0);
 });
 
@@ -1001,11 +1181,7 @@ ipcMain.on('clear-unlock-history', (event) => {
 
 ipcMain.on('process-image', (event, data) => {
     data.user_data_path = app.getPath('userData');
-    if (app.isPackaged && pyProcess && !pyProcess.killed) {
-        pyProcess.stdin.write(JSON.stringify(data) + '\n');
-    } else if (pyshell) {
-        pyshell.send(data);
-    }
+    sendToAi(data);
 });
 
 ipcMain.on('check-registration-status', (event) => {
@@ -1222,23 +1398,12 @@ ipcMain.on('start-update', (event, { downloadUrl }) => {
 
 app.on('before-quit', () => {
     setTaskManagerPolicy(false); // Safety net: Khôi phục Task Manager (v6.1.0)
-    if (pyProcess) pyProcess.kill();
-    if (pyshell) pyshell.end();
+    if (aiHibernateTimer) { clearTimeout(aiHibernateTimer); aiHibernateTimer = null; }
+    shutdownPython();
     manageKeyGuard(false);
     globalShortcut.unregisterAll();
 });
 
 app.on('window-all-closed', function () {
     if (process.platform !== 'darwin') app.quit();
-});
-// Tự động cấp quyền Camera (v2.8.7)
-app.on('web-contents-created', (event, contents) => {
-    contents.session.setPermissionCheckHandler((webContents, permission) => {
-        if (permission === 'media') return true;
-        return false;
-    });
-    contents.session.setPermissionRequestHandler((webContents, permission, callback) => {
-        if (permission === 'media') return callback(true);
-        callback(false);
-    });
 });

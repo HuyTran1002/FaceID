@@ -1,6 +1,6 @@
 {
   "name": "faceid",
-  "version": "6.3.6",
+  "version": "6.4.0",
   "description": "FaceID Security Pro Screen Lock",
   "main": "main.js",
   "scripts": {
@@ -23,7 +23,17 @@
     },
     "extraResources": [
       "python_core/**/*",
-      "models/**/*"
+      {
+        "from": "models",
+        "to": "models",
+        "filter": [
+          "face_landmarker.task"
+        ]
+      }
+    ],
+    "electronLanguages": [
+      "en-US",
+      "vi"
     ],
     "files": [
       "index.html",
@@ -41,7 +51,6 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "face-api.js": "^0.22.2",
     "python-shell": "^5.0.0"
   },
   "devDependencies": {

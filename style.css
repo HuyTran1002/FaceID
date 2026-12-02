@@ -478,6 +478,7 @@ input[type="password"]:focus {
     width: 100%;
     height: 100%;
     pointer-events: none;
+    z-index: 6;
 }
 
 .hud-target-brackets {
@@ -533,6 +534,7 @@ input[type="password"]:focus {
     min-width: 300px;
     text-align: center;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    z-index: 15;
 }
 
 #scan-status-msg {
