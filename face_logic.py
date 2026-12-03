@@ -55,10 +55,33 @@ scan_state = {
     "miss_counter": 0,       # Bộ đếm sai số linh hoạt (v4.2.0)
     "occlusion_counter": 0,
     "no_face_streak": 0,
-    "awaiting_blink": None,  # Tối ưu hóa: Bỏ qua face_encodings nặng khi đang chờ chớp mắt
+    "reg_frame_tick": 0,
+    "awaiting_blink": None,  # Legacy alias
+    "ekyc": {
+        "stage": "ALIGN",
+        "align_streak": 0,
+        "id_attempts": 0,
+        "cooldown_until": 0.0,
+        "candidate": None,
+        "profile_b64": "",
+        "similarity": 0.0,
+        "security_level": "NORMAL",
+        "threshold": 0.42,
+        "challenge_type": None,
+        "challenge_phase": 0,
+        "challenge_start": 0.0,
+        "baseline_yaw": 0.5,
+        "base_fh": 0.4,
+        "flash_seq": ["red", "blue"],
+        "flash_phase_start": 0.0,
+        "flash_samples": {"red": [], "blue": []}
+    },
     # --- ANTI-SPOOFING STATE v6.0 ---
     "liveness": {
         "ear_history": [],      # Lịch sử EAR để phát hiện chớp mắt
+        "pitch_history": [],    # Lịch sử pitch để chặn ngước/cúi đầu lừa chớp mắt
+        "was_open": False,      # Xác nhận mắt đã mở trước khi nhắm
+        "pitch_unstable": False,# Cờ báo đầu đang ngước/cúi mạnh
         "blink_detected": False,# Đã phát hiện chớp mắt chưa
         "blink_count": 0,       # Số lần chớp mắt
         "consec_low_ear": 0,    # Số frame liên tiếp EAR thấp (đang nhắm)
@@ -110,27 +133,28 @@ def check_texture_liveness(roi_gray):
         hist = hist.astype(np.float64)
         hist /= (hist.sum() + 1e-7)
         
-        # Variance của histogram → ảnh thật có phân bố đều hơn
-        lbp_variance = np.var(hist)
+        # Entropy Shannon của histogram LBP → da thật có phân bố vi cấu trúc phong phú (entropy cao)
+        nonzero = hist[hist > 0]
+        lbp_entropy = -np.sum(nonzero * np.log2(nonzero))
         
         # 2. Laplacian variance → đo độ sắc nét micro
         laplacian = cv2.Laplacian(resized, cv2.CV_64F)
         lap_var = laplacian.var()
         
         # Chuẩn hóa điểm (0-1)
-        lbp_score = min(1.0, lbp_variance / 0.015)
-        lap_score = min(1.0, lap_var / 500.0)
+        lbp_score = min(1.0, max(0.0, (lbp_entropy - 3.5) / 3.0))
+        lap_score = min(1.0, lap_var / 400.0)
         
-        combined_score = lbp_score * 0.5 + lap_score * 0.5
-        is_live = combined_score > 0.35
+        combined_score = lbp_score * 0.55 + lap_score * 0.45
+        is_live = combined_score > 0.38
         
         return is_live, round(combined_score, 3)
     except Exception:
-        return True, 0.5  # Lỗi → cho qua (fail-open)
+        return False, 0.0  # Fail-closed khi lỗi phân tích texture
 
-def check_blink_liveness(landmarks, w, h, liveness_state):
-    """Lớp 2: Phát hiện chớp mắt bằng Eye Aspect Ratio.
-    Ảnh tĩnh không bao giờ có EAR thay đổi → bị phát hiện.
+def check_blink_liveness(landmarks, w, h, liveness_state, blendshapes=None, pitch=0.0):
+    """Lớp 2: Phát hiện chớp mắt kết hợp EAR 2D + MediaPipe Blendshapes + Pitch Stability Gate.
+    Chặn triệt để ngước/cúi đầu lừa EAR 2D và ảnh tĩnh.
     Returns: (blink_detected_overall, current_ear, blink_count)
     """
     LEFT_EYE = [33, 160, 158, 133, 153, 144]
@@ -139,39 +163,58 @@ def check_blink_liveness(landmarks, w, h, liveness_state):
     left_ear = compute_ear(landmarks, LEFT_EYE, w, h)
     right_ear = compute_ear(landmarks, RIGHT_EYE, w, h)
     avg_ear = (left_ear + right_ear) / 2.0
-    
-    # Lưu lịch sử EAR
-    liveness_state["ear_history"].append(avg_ear)
-    if len(liveness_state["ear_history"]) > 30:
-        liveness_state["ear_history"] = liveness_state["ear_history"][-30:]
 
-    # v6.2: Dynamic EAR Threshold để tối ưu nhận diện chớp mắt mọi cỡ mắt
-    if len(liveness_state["ear_history"]) > 5:
+    m_shapes = {s.category_name: s.score for s in blendshapes} if blendshapes else {}
+    blink_l = m_shapes.get('eyeBlinkLeft', 0.0)
+    blink_r = m_shapes.get('eyeBlinkRight', 0.0)
+    avg_blink_bs = (blink_l + blink_r) / 2.0
+    has_bs = bool(m_shapes)
+
+    # Pitch Stability Gate: chặn ngước/cúi đầu làm co hình chiếu EAR 2D
+    ph = liveness_state.setdefault("pitch_history", [])
+    prev_pitch = ph[-1] if ph else pitch
+    ph.append(pitch)
+    if len(ph) > 10:
+        del ph[:-10]
+    recent_p = ph[-5:]
+    pitch_delta = abs(pitch - prev_pitch)
+    pitch_span = (max(recent_p) - min(recent_p)) if len(recent_p) >= 2 else 0.0
+    pitch_unstable = (pitch_delta > 12.0) or (pitch_span > 22.0)
+    liveness_state["pitch_unstable"] = pitch_unstable
+    
+    # Chỉ cập nhật baseline EAR khi đầu ổn định (tránh ngước lên làm hỏng ngưỡng)
+    if not pitch_unstable:
+        liveness_state["ear_history"].append(avg_ear)
+        if len(liveness_state["ear_history"]) > 30:
+            liveness_state["ear_history"] = liveness_state["ear_history"][-30:]
+
+    if len(liveness_state["ear_history"]) > 3:
         max_ear = max(liveness_state["ear_history"])
-        # Chớp mắt là khi EAR giảm đi ít nhất 20% so với lúc mở mắt to nhất
-        EAR_THRESHOLD = max_ear * 0.80
-        # Giới hạn ngưỡng dao động từ 0.14 đến 0.24 để tránh nhiễu
-        EAR_THRESHOLD = max(0.14, min(0.24, EAR_THRESHOLD))
+        EAR_THRESHOLD = max(0.13, min(0.24, max_ear * 0.80))
     else:
         EAR_THRESHOLD = 0.19
-        
-    CONSEC_FRAMES = 1  # v6.1: Chỉ cần 1 frame EAR thấp = đang chớp
-    
-    # Phát hiện chớp mắt
-    if avg_ear < EAR_THRESHOLD:
-        liveness_state["consec_low_ear"] += 1
+
+    is_open = (not has_bs and avg_ear >= EAR_THRESHOLD) or (has_bs and avg_blink_bs < 0.25)
+    if has_bs:
+        bs_closed = (blink_l >= 0.36 and blink_r >= 0.36 and abs(blink_l - blink_r) < 0.35)
+        is_closed = (not pitch_unstable) and bs_closed and (avg_ear < EAR_THRESHOLD or avg_blink_bs >= 0.50)
     else:
-        if liveness_state["consec_low_ear"] >= CONSEC_FRAMES:
-            # Một cú chớp mắt hoàn chỉnh: EAR giảm → rồi tăng lại
+        is_closed = (not pitch_unstable) and (avg_ear < EAR_THRESHOLD)
+
+    if pitch_unstable:
+        liveness_state["consec_low_ear"] = 0
+    elif is_closed and liveness_state.get("was_open", False):
+        liveness_state["consec_low_ear"] += 1
+    elif is_open:
+        if liveness_state["consec_low_ear"] >= 1:
             liveness_state["blink_count"] += 1
             liveness_state["blink_detected"] = True
         liveness_state["consec_low_ear"] = 0
+        liveness_state["was_open"] = True
     
-    # v6.1: Kiểm tra ảnh tĩnh CHỈ KHI chưa phát hiện blink
-    # Một khi đã chớp mắt thành công → KHÔNG bao giờ reset
+    # Kiểm tra ảnh tĩnh CHỈ KHI chưa phát hiện blink
     if not liveness_state["blink_detected"] and len(liveness_state["ear_history"]) >= 20:
         ear_std = np.std(liveness_state["ear_history"][-20:])
-        # Ảnh tĩnh: std < 0.001 (EAR hoàn toàn không đổi qua 20 frame)
         if ear_std < 0.001:
             liveness_state["blink_detected"] = False
             liveness_state["blink_count"] = 0
@@ -211,26 +254,24 @@ def check_frequency_liveness(roi_gray):
         
         return is_live, round(score, 3)
     except Exception:
-        return True, 0.5
+        return False, 0.0
 
-def run_liveness_check(roi, landmarks, w, h, liveness_state):
+def run_liveness_check(roi, landmarks, w, h, liveness_state, blendshapes=None, pitch=0.0):
     """Chạy 3 lớp anti-spoofing và tổng hợp kết quả."""
     roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
     
     # Lớp 1: Texture
     tex_live, tex_score = check_texture_liveness(roi_gray)
     
-    # Lớp 2: Blink
-    blink_ok, current_ear, blink_count = check_blink_liveness(landmarks, w, h, liveness_state)
+    # Lớp 2: Blink (EAR + Blendshapes + Pitch Gate)
+    blink_ok, current_ear, blink_count = check_blink_liveness(
+        landmarks, w, h, liveness_state, blendshapes=blendshapes, pitch=pitch
+    )
     
     # Lớp 3: Frequency
     freq_live, freq_score = check_frequency_liveness(roi_gray)
     
     liveness_state["frames_checked"] += 1
-    
-    # Quyết định: cần pass ít nhất 1/2 passive check (texture + frequency)
-    passive_checks_passed = sum([tex_live, freq_live])
-    is_passive_live = passive_checks_passed >= 1
     
     # Lưu điểm spoofing
     spoof_score = (tex_score + freq_score) / 2.0
@@ -240,17 +281,19 @@ def run_liveness_check(roi, landmarks, w, h, liveness_state):
     
     # Trung bình điểm qua nhiều frame để ổn định
     avg_spoof_score = np.mean(liveness_state["spoof_score_history"])
+    is_passive_live = tex_live or freq_live or (avg_spoof_score >= 0.25)
     
     return {
         "is_passive_live": is_passive_live,
         "blink_detected": blink_ok,
         "blink_count": blink_count,
         "current_ear": current_ear,
+        "pitch_unstable": liveness_state.get("pitch_unstable", False),
         "texture_score": tex_score,
         "frequency_score": freq_score,
         "liveness_score": round(avg_spoof_score, 2),
         "frames_checked": liveness_state["frames_checked"],
-        "is_spoofing": not is_passive_live and liveness_state["frames_checked"] >= 5 and avg_spoof_score < 0.30
+        "is_spoofing": (liveness_state["frames_checked"] >= 15) and (not tex_live) and (not freq_live) and (avg_spoof_score < 0.18)
     }
 
 def reset_liveness_state():
@@ -258,6 +301,9 @@ def reset_liveness_state():
     scan_state["awaiting_blink"] = None
     scan_state["liveness"] = {
         "ear_history": [],
+        "pitch_history": [],
+        "was_open": False,
+        "pitch_unstable": False,
         "blink_detected": False,
         "blink_count": 0,
         "consec_low_ear": 0,
@@ -277,6 +323,26 @@ def reset_scan_state():
     scan_state["miss_counter"] = 0
     scan_state["occlusion_counter"] = 0
     scan_state["no_face_streak"] = 0
+    scan_state["reg_frame_tick"] = 0
+    scan_state["ekyc"] = {
+        "stage": "ALIGN",
+        "align_streak": 0,
+        "id_attempts": 0,
+        "cooldown_until": 0.0,
+        "candidate": None,
+        "profile_b64": "",
+        "similarity": 0.0,
+        "security_level": "NORMAL",
+        "threshold": 0.42,
+        "challenge_type": None,
+        "challenge_phase": 0,
+        "challenge_start": 0.0,
+        "baseline_yaw": 0.5,
+        "base_fh": 0.4,
+        "flash_seq": ["red", "blue"],
+        "flash_phase_start": 0.0,
+        "flash_samples": {"red": [], "blue": []}
+    }
     reset_liveness_state()
 
 def adjust_gamma(image, gamma=1.0):
@@ -321,6 +387,68 @@ def calculate_pitch_cleanroom(landmarks, w, h):
     inner_eyes_y = (landmarks[133].y + landmarks[362].y) / 2 * h
     diff = bridge - inner_eyes_y
     return diff * 5
+
+def compute_yaw_pos(landmarks):
+    """Tỉ lệ vị trí ngang của chóp mũi giữa hai má (0.5 = nhìn thẳng).
+    Ảnh đầu vào đã mirror từ renderer: quay trái → giảm (<0.39), quay phải → tăng (>0.61).
+    """
+    x_left = min(landmarks[234].x, landmarks[454].x)
+    x_right = max(landmarks[234].x, landmarks[454].x)
+    span = x_right - x_left
+    if span < 1e-4:
+        return 0.5
+    return (landmarks[1].x - x_left) / span
+
+def sample_skin_rb(raw_img, landmarks, w, h):
+    """Đo độ lệch kênh màu (R - B) riêng cho 3 vùng da (má trái, má phải, trán)."""
+    pts = [123, 352, 151]
+    vals = []
+    for idx in pts:
+        cx = int(landmarks[idx].x * w)
+        cy = int(landmarks[idx].y * h)
+        x1, x2 = max(0, cx - 6), min(w, cx + 7)
+        y1, y2 = max(0, cy - 6), min(h, cy + 7)
+        patch = raw_img[y1:y2, x1:x2]
+        if patch.size > 0:
+            b_mean = float(np.mean(patch[:, :, 0]))
+            r_mean = float(np.mean(patch[:, :, 2]))
+            vals.append(r_mean - b_mean)
+        else:
+            vals.append(0.0)
+    return tuple(vals)
+
+def select_diverse_templates(encodings, k=5):
+    """Chọn tối đa k vector đại diện đa dạng nhất (medoid + farthest-point sampling)."""
+    arr = np.array(encodings, dtype=np.float64)
+    if len(arr) <= k:
+        return [e.tolist() for e in arr]
+    mean_vec = np.mean(arr, axis=0)
+    dists_to_mean = np.linalg.norm(arr - mean_vec, axis=1)
+    selected_idx = [int(np.argmin(dists_to_mean))]
+    while len(selected_idx) < k:
+        min_dists = np.min(
+            [np.linalg.norm(arr - arr[i], axis=1) for i in selected_idx],
+            axis=0
+        )
+        for i in selected_idx:
+            min_dists[i] = -1.0
+        selected_idx.append(int(np.argmax(min_dists)))
+    return [arr[i].tolist() for i in selected_idx]
+
+def build_known_bank(reg):
+    """Trả về (known_encs, owner_objs) hỗ trợ cả legacy `model` lẫn multi-template `models`."""
+    encs = []
+    owners = []
+    for f in reg:
+        templates = f.get('models')
+        if templates and isinstance(templates, list) and len(templates) > 0:
+            for t in templates:
+                encs.append(np.array(t))
+                owners.append(f)
+        elif 'model' in f:
+            encs.append(np.array(f['model']))
+            owners.append(f)
+    return encs, owners
 
 def get_skin_color(img, landmarks, w, h):
     try:
@@ -506,13 +634,8 @@ while True:
         res = detector.detect(mp_img)
         if not res.face_landmarks:
             scan_state["no_face_streak"] = scan_state.get("no_face_streak", 0) + 1
-            if scan_state["no_face_streak"] >= 3:
-                scan_state["verify_buffer"] = []
-                scan_state["last_match"] = None
-                scan_state["occlusion_counter"] = 0
-                ab = scan_state.get("awaiting_blink")
-                if ab and (time.time() - ab.get("start_time", 0) > 2.0):
-                    reset_liveness_state()
+            if scan_state["no_face_streak"] >= 15:
+                reset_scan_state()
             print(json.dumps({"success": False, "status": "no_face", "detail": "Không tìm thấy khuôn mặt"}), flush=True); continue
         scan_state["no_face_streak"] = 0
         landmarks = res.face_landmarks[0]
@@ -523,10 +646,13 @@ while True:
         mouth_occluded = False
         if blendshapes:
             m_shapes = {s.category_name: s.score for s in blendshapes}
-            # Logic hỗn hợp: Blendshapes + Khoảng cách môi (v4.2.0)
-            lip_dist = abs(landmarks[13].y - landmarks[14].y)
-            # Logic v4.2.5: Chống nhấp nháy + Phản hồi tức thì
-            is_currently_occluded = (m_shapes.get('jawOpen', 0) < 0.10 and m_shapes.get('mouthClose', 0) > 0.90) or lip_dist < 0.002
+            is_currently_occluded = (
+                m_shapes.get('jawOpen', 0) < 0.03
+                and m_shapes.get('mouthClose', 0) > 0.92
+                and m_shapes.get('mouthPucker', 0) < 0.05
+                and m_shapes.get('mouthSmileLeft', 0) < 0.05
+                and m_shapes.get('mouthSmileRight', 0) < 0.05
+            )
             
             if is_currently_occluded:
                 # Giới hạn counter tối đa là 10 để thoát trạng thái nhanh (0.3s)
@@ -561,263 +687,448 @@ while True:
         roi = raw_img[y1:y2, x1:x2]
         if roi.size == 0: continue
 
-        # --- TỐI ƯU SIÊU TỐC (v6.3.5): FAST-PATH KHI ĐANG CHỜ CHỚP MẮT ---
-        # Người dùng đã được xác thực 100% qua Consensus Voting.
-        # Bỏ qua hoàn toàn dlib ResNet face_encodings (tiết kiệm 120ms CPU 100%),
-        # chỉ dùng MediaPipe landmarks kiểm tra chớp mắt siêu nhạy (60 FPS, <10ms latency).
-        if mode == 'detect' and scan_state.get("awaiting_blink"):
-            ab = scan_state["awaiting_blink"]
-            if time.time() - ab.get("start_time", 0) > 6.0:
-                # Quá 6 giây không chớp mắt → Reset trạng thái để quét lại
-                scan_state["awaiting_blink"] = None
-                scan_state["verify_buffer"] = []
-                reset_liveness_state()
-            else:
-                liveness_result = run_liveness_check(roi, landmarks, w, h, scan_state["liveness"])
+        # --- BANK-GRADE eKYC STATE MACHINE (ALIGN -> VERIFY_ID -> LIVENESS -> CONFIRM) ---
+        current_threshold = 0.38 if mouth_occluded else 0.42
+        if mode == 'detect':
+            ekyc = scan_state["ekyc"]
+            yaw_pos = compute_yaw_pos(landmarks)
+            nx1, ny1, nx2, ny2 = features["bbox"]
+            cx, cy = (nx1 + nx2) * 0.5, (ny1 + ny2) * 0.5
+            fh = ny2 - ny1
+
+            # --- STAGE 3: LIVENESS (BANK-GRADE ZOOM-IN + ACTIVE SCREEN FLASH) ---
+            if ekyc["stage"] == "LIVENESS":
+                if time.time() - ekyc["challenge_start"] > 10.0:
+                    ekyc["stage"] = "ALIGN"
+                    ekyc["align_streak"] = 0
+                    ekyc["id_attempts"] = 0
+                    reset_liveness_state()
+                    print(json.dumps({
+                        "success": True,
+                        "status": "verifying",
+                        "progress": 10,
+                        "ekyc_stage": "ALIGN",
+                        "oval_aligned": False,
+                        "flash_color": None,
+                        "features": features,
+                        "pitch": pitch,
+                        "detail": "Hết thời gian xác thực — Nhìn thẳng để thử lại"
+                    }), flush=True)
+                    continue
+
+                liveness_result = run_liveness_check(
+                    roi, landmarks, w, h, scan_state["liveness"],
+                    blendshapes=blendshapes, pitch=pitch
+                )
                 liveness_info = {
                     "liveness_score": liveness_result["liveness_score"],
                     "blink_count": liveness_result["blink_count"],
                     "blink_ok": liveness_result["blink_detected"],
                     "ear": liveness_result["current_ear"]
                 }
-                if liveness_result["blink_detected"]:
-                    # ĐÃ CHỚP MẮT THÀNH CÔNG → MỞ KHÓA NGAY LẬP TỨC
-                    cand = ab["candidate"]
-                    prof_b64 = ab["profile_b64"]
-                    sim = ab["similarity"]
-                    sec = ab["security_level"]
-                    scan_state["verify_buffer"] = []
-                    scan_state["miss_counter"] = 0
-                    scan_state["last_match"] = None
-                    scan_state["awaiting_blink"] = None
-                    reset_liveness_state()
+
+                if liveness_result["is_spoofing"]:
+                    reset_scan_state()
                     print(json.dumps({
-                        "success": True, 
-                        "status": "success", 
-                        "match": cand, 
+                        "success": True,
+                        "status": "spoofing_detected",
+                        "flash_color": None,
+                        "features": features,
+                        "pitch": pitch,
+                        "liveness": liveness_result["liveness_score"],
+                        "detail": "⚠️ PHÁT HIỆN GIẢ MẠO!"
+                    }), flush=True)
+                    continue
+
+                phase = ekyc["challenge_phase"]
+                if phase == 0:
+                    if liveness_result["blink_detected"]:
+                        ekyc["challenge_phase"] = 1
+                        ekyc["flash_phase_start"] = time.time()
+                        ekyc["flash_samples"] = {"red": [], "blue": []}
+                        col = ekyc["flash_seq"][0]
+                        print(json.dumps({
+                            "success": True,
+                            "status": "blink_required",
+                            "match": ekyc["candidate"],
+                            "profile_img": ekyc["profile_b64"],
+                            "progress": 72,
+                            "ekyc_stage": "LIVENESS",
+                            "oval_aligned": True,
+                            "flash_color": col,
+                            "features": features,
+                            "pitch": pitch,
+                            "similarity": ekyc["similarity"],
+                            "challenge_type": "bank_ekyc",
+                            "challenge_label": "QUÉT ÁNH SÁNG",
+                            "liveness": liveness_info,
+                            "detail": "💡 GIỮ YÊN — ĐANG QUÉT PHẢN XẠ ÁNH SÁNG..."
+                        }), flush=True)
+                    else:
+                        prompt_detail = "⚠️ GIỮ THẲNG ĐẦU — CHỚP MẮT TỰ NHIÊN" if liveness_result.get("pitch_unstable") else f"✅ {ekyc['candidate']} — 👁️ CHỚP MẮT TỰ NHIÊN"
+                        print(json.dumps({
+                            "success": True,
+                            "status": "blink_required",
+                            "match": ekyc["candidate"],
+                            "profile_img": ekyc["profile_b64"],
+                            "progress": 60,
+                            "ekyc_stage": "LIVENESS",
+                            "oval_aligned": True,
+                            "flash_color": None,
+                            "features": features,
+                            "pitch": pitch,
+                            "similarity": ekyc["similarity"],
+                            "challenge_type": "bank_ekyc",
+                            "challenge_label": "CHỚP MẮT",
+                            "liveness": liveness_info,
+                            "detail": prompt_detail
+                        }), flush=True)
+                    continue
+
+                if phase == 1:
+                    col = ekyc["flash_seq"][0]
+                    elapsed = time.time() - ekyc["flash_phase_start"]
+                    if elapsed >= 0.15:
+                        ekyc["flash_samples"][col].append(sample_skin_rb(raw_img, landmarks, w, h))
+                    if elapsed >= 0.50 and len(ekyc["flash_samples"][col]) >= 1:
+                        ekyc["challenge_phase"] = 2
+                        ekyc["flash_phase_start"] = time.time()
+                        next_col = ekyc["flash_seq"][1]
+                        print(json.dumps({
+                            "success": True,
+                            "status": "blink_required",
+                            "match": ekyc["candidate"],
+                            "profile_img": ekyc["profile_b64"],
+                            "progress": 84,
+                            "ekyc_stage": "LIVENESS",
+                            "oval_aligned": True,
+                            "flash_color": next_col,
+                            "features": features,
+                            "pitch": pitch,
+                            "similarity": ekyc["similarity"],
+                            "challenge_type": "bank_ekyc",
+                            "challenge_label": "QUÉT ÁNH SÁNG",
+                            "liveness": liveness_info,
+                            "detail": "💡 GIỮ YÊN — ĐANG XÁC THỰC ÁNH SÁNG 3D..."
+                        }), flush=True)
+                    else:
+                        print(json.dumps({
+                            "success": True,
+                            "status": "blink_required",
+                            "match": ekyc["candidate"],
+                            "profile_img": ekyc["profile_b64"],
+                            "progress": 74,
+                            "ekyc_stage": "LIVENESS",
+                            "oval_aligned": True,
+                            "flash_color": col,
+                            "features": features,
+                            "pitch": pitch,
+                            "similarity": ekyc["similarity"],
+                            "challenge_type": "bank_ekyc",
+                            "challenge_label": "QUÉT ÁNH SÁNG",
+                            "liveness": liveness_info,
+                            "detail": "💡 GIỮ YÊN — ĐANG QUÉT PHẢN XẠ ÁNH SÁNG..."
+                        }), flush=True)
+                    continue
+
+                # Phase 2: Flash Color 2 + 3-Zone Check + Final Identity Re-verify
+                col = ekyc["flash_seq"][1]
+                elapsed = time.time() - ekyc["flash_phase_start"]
+                if elapsed >= 0.15:
+                    ekyc["flash_samples"][col].append(sample_skin_rb(raw_img, landmarks, w, h))
+
+                if elapsed >= 0.50 and len(ekyc["flash_samples"][col]) >= 1:
+                    red_arr = np.mean(np.array(ekyc["flash_samples"]["red"]), axis=0)
+                    blue_arr = np.mean(np.array(ekyc["flash_samples"]["blue"]), axis=0)
+                    zone_deltas = red_arr - blue_arr
+                    flash_delta = float(np.mean(zone_deltas))
+                    zones_passed = int(np.sum(zone_deltas >= 1.5))
+                    if flash_delta < 2.5 or zones_passed < 2:
+                        reset_scan_state()
+                        print(json.dumps({
+                            "success": True,
+                            "status": "spoofing_detected",
+                            "flash_color": None,
+                            "features": features,
+                            "pitch": pitch,
+                            "liveness": liveness_result["liveness_score"],
+                            "detail": f"⚠️ KHÔNG PHÁT HIỆN PHẢN XẠ ÁNH SÁNG ({flash_delta:.1f}, {zones_passed}/3 vùng) — Tăng độ sáng màn hình hoặc không dùng ảnh/video!"
+                        }), flush=True)
+                        continue
+
+                    roi_stabilized = get_stabilized_img(roi)
+                    rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
+                    re_encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
+                    if not re_encs:
+                        print(json.dumps({
+                            "success": True,
+                            "status": "blink_required",
+                            "match": ekyc["candidate"],
+                            "profile_img": ekyc["profile_b64"],
+                            "progress": 92,
+                            "ekyc_stage": "LIVENESS",
+                            "oval_aligned": True,
+                            "flash_color": None,
+                            "features": features,
+                            "pitch": pitch,
+                            "similarity": ekyc["similarity"],
+                            "challenge_type": "zoom_flash",
+                            "challenge_label": "ĐANG XÁC NHẬN",
+                            "liveness": liveness_info,
+                            "detail": "ĐANG XÁC NHẬN..."
+                        }), flush=True)
+                        continue
+
+                    reg = get_faces(user_data_path)
+                    cand_obj = next((f for f in reg if f.get('name') == ekyc["candidate"]), None)
+                    cand_encs, _ = build_known_bank([cand_obj]) if cand_obj else ([], [])
+                    re_dist = float(min(get_face_recognition().face_distance(cand_encs, re_encs[0]))) if cand_encs else 1.0
+                    re_limit = ekyc["threshold"] + 0.03
+
+                    if re_dist > re_limit:
+                        reset_scan_state()
+                        print(json.dumps({
+                            "success": True,
+                            "status": "spoofing_detected",
+                            "flash_color": None,
+                            "features": features,
+                            "pitch": pitch,
+                            "liveness": liveness_result["liveness_score"],
+                            "detail": "⚠️ PHÁT HIỆN ĐÁNH TRÁO KHUÔN MẶT!"
+                        }), flush=True)
+                        continue
+
+                    cand = ekyc["candidate"]
+                    prof_b64 = ekyc["profile_b64"]
+                    sim = ekyc["similarity"]
+                    sec = ekyc["security_level"]
+                    liveness_info["flash_delta"] = round(flash_delta, 2)
+                    reset_scan_state()
+                    print(json.dumps({
+                        "success": True,
+                        "status": "success",
+                        "match": cand,
                         "profile_img": prof_b64,
-                        "features": features, 
-                        "pitch": pitch, 
-                        "similarity": sim, 
-                        "liveness": liveness_info, 
+                        "progress": 100,
+                        "oval_aligned": True,
+                        "flash_color": None,
+                        "features": features,
+                        "pitch": pitch,
+                        "similarity": sim,
+                        "liveness": liveness_info,
                         "security_level": sec
                     }), flush=True)
                     continue
-                else:
-                    # TIẾP TỤC CHỜ CHỚP MẮT (MƯỢT MÀ 60 FPS)
-                    print(json.dumps({
-                        "success": True, 
-                        "status": "blink_required", 
-                        "match": ab["candidate"], 
-                        "profile_img": ab["profile_b64"], 
-                        "progress": 100, 
-                        "features": features, 
-                        "pitch": pitch, 
-                        "similarity": ab["similarity"], 
-                        "liveness": liveness_info, 
-                        "detail": f"✅ Nhận diện OK ({ab['similarity']:.1f}%) — Vui lòng CHỚP MẮT để xác nhận người thật"
-                    }), flush=True)
-                    continue
 
-        # Áp dụng bộ lọc khử lóa kính cho vùng mắt/mặt
-        roi_stabilized = get_stabilized_img(roi)
-        rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
-        
-        # Encoding trên vùng ROI đã được làm sạch (Lazy Loaded)
-        encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
-        
-        if not encs:
-            scan_state["verify_buffer"] = []
-            print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True); continue
-        cur_enc = encs[0]
-        # --- DYNAMIC SECURITY LEVELS v4.2.1 ---
-        # 0.42: Tiêu chuẩn (Rất an toàn)
-        # 0.38: Chế độ che khuất (Cân bằng lại để dễ nhận diện hơn)
-        current_threshold = 0.38 if mouth_occluded else 0.42
-
-        if mode == 'detect':
-            reg = get_faces(user_data_path)
-            if not reg:
-                print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True); continue
-            known_encs = [np.array(f['model']) for f in reg]
-            
-            dists = get_face_recognition().face_distance(known_encs, cur_enc)
-            min_dist = float(min(dists)) if len(dists) > 0 else 1.0
-            
-            # --- ANTI-SPOOFING CHECK v6.0 ---
-            liveness_result = run_liveness_check(roi, landmarks, w, h, scan_state["liveness"])
-            
-            # Nếu phát hiện spoofing rõ ràng → từ chối ngay
-            if liveness_result["is_spoofing"]:
-                scan_state["verify_buffer"] = []
-                reset_liveness_state()
                 print(json.dumps({
                     "success": True,
-                    "status": "spoofing_detected",
+                    "status": "blink_required",
+                    "match": ekyc["candidate"],
+                    "profile_img": ekyc["profile_b64"],
+                    "progress": 85,
+                    "ekyc_stage": "LIVENESS",
+                    "oval_aligned": True,
+                    "flash_color": col,
                     "features": features,
                     "pitch": pitch,
-                    "liveness": liveness_result["liveness_score"],
-                    "detail": f"⚠️ PHÁT HIỆN GIẢ MẠO! Texture: {liveness_result['texture_score']:.0%} | Freq: {liveness_result['frequency_score']:.0%}"
+                    "similarity": ekyc["similarity"],
+                    "challenge_type": "zoom_flash",
+                    "challenge_label": "QUÉT ÁNH SÁNG",
+                    "liveness": liveness_info,
+                    "detail": "💡 GIỮ YÊN — ĐANG XÁC THỰC ÁNH SÁNG 3D..."
                 }), flush=True)
                 continue
-            
-            # --- CONSENSUS MATCH v6.1 (5-SCAN VOTING SYSTEM) ---
-            # Chuyển đổi face_distance sang % giống nhau (Ánh xạ lập phương)
-            # Công thức: (1 - dist³) * 100 → phản ánh đúng thang đo Euclide 128 chiều
-            similarity_pct = max(0.0, (1.0 - min_dist ** 3)) * 100.0
-            similarity_pct = round(similarity_pct, 2)
-            
-            match_idx = int(np.argmin(dists))
-            user_obj = reg[match_idx]
-            match_name = user_obj['name']
-            
-            # Tăng bộ đếm quét (tối đa 5 lần)
-            scan_state["verify_buffer"].append({"dist": min_dist, "similarity": similarity_pct, "name": match_name})
-            scan_count = len(scan_state["verify_buffer"])
-            max_scans = 5
-            
-            # --- CONSENSUS VOTING: Dùng ngưỡng động theo current_threshold ---
-            vote_threshold_pct = round((1.0 - (current_threshold ** 3)) * 100.0, 2)
-            VOTES_REQUIRED = 3
-            
-            # Đếm số phiếu đạt ngưỡng cho từng người
-            vote_counts = {}
-            for scan in scan_state["verify_buffer"]:
-                if scan["similarity"] >= vote_threshold_pct:
-                    n = scan["name"]
-                    vote_counts[n] = vote_counts.get(n, 0) + 1
-            
-            # Tìm người có nhiều phiếu nhất
-            best_candidate = max(vote_counts, key=vote_counts.get) if vote_counts else None
-            best_votes = vote_counts.get(best_candidate, 0) if best_candidate else 0
-            
-            progress = int((scan_count / max_scans) * 100)
-            
-            # Chỉ trả profile/tên khi đã có ứng viên vượt ngưỡng hợp lệ (tránh hiển thị nhầm cho người lạ)
-            candidate_valid = bool(best_votes >= 1 or similarity_pct >= vote_threshold_pct)
-            display_name = best_candidate or (match_name if similarity_pct >= vote_threshold_pct else None)
-            profile_b64 = ""
-            if candidate_valid and display_name:
-                cand_obj = next((f for f in reg if f.get('name') == display_name), user_obj)
-                profile_b64 = get_profile_thumbnail_b64(user_data_path, cand_obj.get('thumbnail', ''))
-            
-            # Thông tin liveness cho UI
-            liveness_info = {
-                "liveness_score": liveness_result["liveness_score"],
-                "blink_count": liveness_result["blink_count"],
-                "blink_ok": liveness_result["blink_detected"],
-                "ear": liveness_result["current_ear"]
-            }
-            
-            if best_votes >= VOTES_REQUIRED:
-                # --- KIỂM TRA BLINK TRƯỚC KHI MỞ KHÓA (v6.0) ---
-                if not liveness_result["blink_detected"]:
-                    # Đủ phiếu nhận diện NHƯNG chưa chớp mắt → Chuyển sang chế độ awaiting_blink
-                    scan_state["awaiting_blink"] = {
-                        "candidate": best_candidate,
-                        "profile_b64": profile_b64,
-                        "similarity": similarity_pct,
-                        "start_time": time.time(),
-                        "security_level": "STRICT" if mouth_occluded else "NORMAL"
-                    }
+
+            # --- STAGE 1: ALIGN (0ms dlib, chỉ MediaPipe ~25 FPS) ---
+            if ekyc["stage"] == "ALIGN":
+                if time.time() < ekyc.get("cooldown_until", 0.0):
                     print(json.dumps({
                         "success": True,
-                        "status": "blink_required",
-                        "match": best_candidate,
-                        "candidate_valid": True,
-                        "profile_img": profile_b64,
-                        "progress": progress,
+                        "status": "unknown",
+                        "candidate_valid": False,
+                        "progress": 0,
+                        "ekyc_stage": "ALIGN",
+                        "oval_aligned": False,
                         "features": features,
                         "pitch": pitch,
-                        "similarity": similarity_pct,
-                        "threshold": vote_threshold_pct,
-                        "votes": best_votes,
-                        "votes_required": VOTES_REQUIRED,
-                        "liveness": liveness_info,
-                        "detail": f"✅ Nhận diện OK ({similarity_pct:.1f}%) — Vui lòng CHỚP MẮT để xác nhận người thật"
+                        "detail": "❌ KHUÔN MẶT KHÔNG KHỚP — Đang thử lại..."
                     }), flush=True)
-                    # KHÔNG reset verify_buffer - giữ phiếu, chờ blink
                     continue
-                
-                # ĐẠT ĐỦ PHIẾU + ĐÃ CHỚP MẮT → MỞ KHÓA
-                reset_scan_state()
+
+                guide = None
+                if fh < 0.24:
+                    guide = "ĐƯA MẶT GẦN CAMERA HƠN"
+                elif fh > 0.88:
+                    guide = "ĐƯA MẶT RA XA MỘT CHÚT"
+                elif abs(cx - 0.5) > 0.22 or abs(cy - 0.5) > 0.24:
+                    guide = "ĐƯA KHUÔN MẶT VÀO GIỮA KHUNG"
+                elif abs(yaw_pos - 0.5) > 0.12:
+                    guide = "NHÌN THẲNG VÀO CAMERA"
+
+                if guide:
+                    ekyc["align_streak"] = 0
+                    print(json.dumps({
+                        "success": True,
+                        "status": "verifying",
+                        "progress": 15,
+                        "ekyc_stage": "ALIGN",
+                        "oval_aligned": False,
+                        "features": features,
+                        "pitch": pitch,
+                        "detail": guide
+                    }), flush=True)
+                    continue
+
+                ekyc["align_streak"] += 1
+                if ekyc["align_streak"] < 2:
+                    print(json.dumps({
+                        "success": True,
+                        "status": "verifying",
+                        "progress": 30,
+                        "ekyc_stage": "ALIGN",
+                        "oval_aligned": True,
+                        "features": features,
+                        "pitch": pitch,
+                        "detail": "GIỮ YÊN KHUÔN MẶT..."
+                    }), flush=True)
+                    continue
+
+                ekyc["stage"] = "VERIFY_ID"
+
+            # --- STAGE 2: VERIFY_ID (Chạy dlib 1 lần duy nhất khi mặt đã thẳng) ---
+            reg = get_faces(user_data_path)
+            if not reg:
+                print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
+                continue
+
+            roi_stabilized = get_stabilized_img(roi)
+            rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
+            encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
+            if not encs:
+                ekyc["stage"] = "ALIGN"
+                ekyc["align_streak"] = 0
                 print(json.dumps({
-                    "success": True, 
-                    "status": "success", 
-                    "match": best_candidate, 
-                    "profile_img": profile_b64,
+                    "success": True,
+                    "status": "verifying",
+                    "progress": 20,
+                    "ekyc_stage": "ALIGN",
+                    "oval_aligned": False,
+                    "features": features,
+                    "pitch": pitch,
+                    "detail": "GIỮ YÊN KHUÔN MẶT..."
+                }), flush=True)
+                continue
+
+            cur_enc = encs[0]
+            known_encs, owners = build_known_bank(reg)
+            dists = get_face_recognition().face_distance(known_encs, cur_enc) if known_encs else []
+            min_dist = float(min(dists)) if len(dists) > 0 else 1.0
+            similarity_pct = round(max(0.0, (1.0 - min_dist ** 3)) * 100.0, 2)
+            match_idx = int(np.argmin(dists)) if len(dists) > 0 else 0
+            user_obj = owners[match_idx]
+            ekyc["id_attempts"] += 1
+
+            if min_dist <= current_threshold:
+                flash_seq = random.choice([["red", "blue"], ["blue", "red"]])
+                profile_b64 = get_profile_thumbnail_b64(user_data_path, user_obj.get('thumbnail', ''))
+                reset_liveness_state()
+                ekyc["stage"] = "LIVENESS"
+                ekyc["candidate"] = user_obj['name']
+                ekyc["profile_b64"] = profile_b64
+                ekyc["similarity"] = similarity_pct
+                ekyc["security_level"] = "STRICT" if mouth_occluded else "NORMAL"
+                ekyc["threshold"] = current_threshold
+                ekyc["challenge_type"] = "bank_ekyc"
+                ekyc["challenge_phase"] = 0
+                ekyc["challenge_start"] = time.time()
+                ekyc["baseline_yaw"] = yaw_pos
+                ekyc["base_fh"] = fh
+                ekyc["flash_seq"] = flash_seq
+                ekyc["flash_phase_start"] = time.time()
+                ekyc["flash_samples"] = {"red": [], "blue": []}
+
+                print(json.dumps({
+                    "success": True,
+                    "status": "blink_required",
+                    "match": user_obj['name'],
                     "candidate_valid": True,
-                    "threshold": vote_threshold_pct,
-                    "votes": best_votes,
-                    "votes_required": VOTES_REQUIRED,
+                    "profile_img": profile_b64,
+                    "progress": 55,
+                    "ekyc_stage": "LIVENESS",
+                    "oval_aligned": True,
+                    "flash_color": None,
+                    "features": features,
                     "pitch": pitch,
                     "similarity": similarity_pct,
-                    "liveness": liveness_info,
-                    "security_level": "STRICT" if mouth_occluded else "NORMAL"
+                    "challenge_type": "bank_ekyc",
+                    "challenge_label": "CHỚP MẮT",
+                    "detail": f"✅ {user_obj['name']} ({similarity_pct:.1f}%) — 👁️ CHỚP MẮT TỰ NHIÊN"
                 }), flush=True)
-            elif scan_count >= max_scans:
-                # HẾT 5 LẦN QUÉT → Không đủ phiếu → Từ chối
-                best_scan = max(scan_state["verify_buffer"], key=lambda x: x["similarity"])
-                scan_state["verify_buffer"] = []
-                scan_state["miss_counter"] = 0
-                scan_state["last_match"] = None
-                reset_liveness_state()
-                
+                continue
+            elif ekyc["id_attempts"] >= 2:
+                ekyc["stage"] = "ALIGN"
+                ekyc["align_streak"] = 0
+                ekyc["id_attempts"] = 0
+                ekyc["cooldown_until"] = time.time() + 1.2
                 print(json.dumps({
                     "success": True,
                     "status": "unknown",
                     "candidate_valid": False,
-                    "features": features,
-                    "pitch": pitch,
-                    "similarity": best_scan["similarity"],
-                    "threshold": vote_threshold_pct,
-                    "votes": best_votes,
-                    "votes_required": VOTES_REQUIRED,
-                    "occlusion": mouth_occluded,
-                    "liveness": liveness_info,
-                    "detail": f"Không đủ phiếu xác thực ({best_votes}/{VOTES_REQUIRED}). Cao nhất: {best_scan['similarity']:.1f}%"
-                }), flush=True)
-            else:
-                # ĐANG QUÉT → Hiển thị tiến trình
-                scan_state["last_match"] = display_name
-                blink_status = f" | 👁️ Blink: {'✓' if liveness_result['blink_detected'] else '✗'}({liveness_result['blink_count']})"
-                print(json.dumps({
-                    "success": True,
-                    "status": "verifying",
-                    "match": display_name,
-                    "candidate_valid": candidate_valid,
-                    "profile_img": profile_b64 if candidate_valid else "",
-                    "progress": progress,
+                    "progress": 0,
+                    "ekyc_stage": "ALIGN",
+                    "oval_aligned": False,
                     "features": features,
                     "pitch": pitch,
                     "similarity": similarity_pct,
-                    "threshold": vote_threshold_pct,
-                    "votes": best_votes,
-                    "votes_required": VOTES_REQUIRED,
-                    "liveness": liveness_info,
-                    "detail": f"QUÉT {scan_count}/{max_scans} — Giống: {similarity_pct:.1f}% | Phiếu: {best_votes}/{VOTES_REQUIRED}{blink_status}"
+                    "detail": f"❌ Không khớp khuôn mặt ({similarity_pct:.1f}%)"
                 }), flush=True)
+                continue
+            else:
+                print(json.dumps({
+                    "success": True,
+                    "status": "verifying",
+                    "progress": 40,
+                    "ekyc_stage": "VERIFY_ID",
+                    "oval_aligned": True,
+                    "features": features,
+                    "pitch": pitch,
+                    "detail": "ĐANG XÁC MINH KHUÔN MẶT..."
+                }), flush=True)
+                continue
+
         elif mode == 'register':
+            scan_state["reg_frame_tick"] = scan_state.get("reg_frame_tick", 0) + 1
+            if scan_state["reg_frame_tick"] % 3 != 1 and len(scan_state["encodings"]) > 0:
+                frame_count = len(scan_state["encodings"])
+                p_range = (max(scan_state["angles"]) - min(scan_state["angles"])) if scan_state["angles"] else 0.0
+                req_range = 10.0 if mouth_occluded else 15.0
+                prog = int((min((p_range / req_range) * 100, 100) + min((frame_count / 15) * 100, 100)) / 2)
+                print(json.dumps({"success": True, "status": "sculpting", "progress": prog, "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
+                continue
+
+            roi_stabilized = get_stabilized_img(roi)
+            rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
+            encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
+            if not encs:
+                print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
+                continue
+            cur_enc = encs[0]
+
             # --- SOFTEN ANTI-COLLISION v4.2.0 ---
             reg = get_faces(user_data_path)
             if reg:
-                known_encs = [np.array(f['model']) for f in reg]
-                dists = get_face_recognition().face_distance(known_encs, cur_enc)
-                # Chặn nếu quá giống < 0.30 hoặc cho phép nếu là biến thể mới 0.30 - 0.40
+                known_encs, owners = build_known_bank(reg)
+                dists = get_face_recognition().face_distance(known_encs, cur_enc) if known_encs else []
                 if len(dists) > 0 and min(dists) < 0.30: 
-                    match_idx = np.argmin(dists)
-                    match_name = reg[match_idx]['name']
+                    match_idx = int(np.argmin(dists))
+                    match_name = owners[match_idx]['name']
                     print(json.dumps({"success": False, "status": "duplicate_face", "match": match_name, "features": features}), flush=True)
                     continue
 
             scan_state["encodings"].append(cur_enc.tolist()); scan_state["angles"].append(pitch)
             
-            # --- SMART SNAPSHOT TRACKING (v4.2.4) ---
-            # Ưu tiên khung hình nhìn thẳng tuyệt đối (Pitch ≈ 0)
             curr_abs_pitch = abs(pitch)
-            # Chỉ cập nhật nếu khung hình mới "thẳng" hơn đáng kể hoặc là khung hình đạt chuẩn "Perfect Straight" (< 3 độ)
             if curr_abs_pitch < scan_state["best_reg_pitch"]:
-                # Nếu đã có một tấm ảnh cực tốt (< 2 độ) thì chỉ thay thế nếu tấm mới còn tốt hơn nữa
                 if scan_state["best_reg_pitch"] < 2.0 and curr_abs_pitch > scan_state["best_reg_pitch"]:
                     pass 
                 else:
@@ -827,7 +1138,7 @@ while True:
             p_range = max(scan_state["angles"]) - min(scan_state["angles"])
             req_range = 10.0 if mouth_occluded else 15.0
             frame_count = len(scan_state["encodings"])
-            min_frames = 50 
+            min_frames = 15
             
             prog_angle = min((p_range / req_range) * 100, 100)
             prog_count = min((frame_count / min_frames) * 100, 100)
@@ -855,7 +1166,8 @@ while True:
                 user = {
                     "id": user_id, 
                     "name": face_name, 
-                    "model": final_enc.tolist(), 
+                    "model": final_enc.tolist(),
+                    "models": select_diverse_templates(scan_state["encodings"], k=5),
                     "thumbnail": thumb_name,
                     "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }

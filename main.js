@@ -1,9 +1,9 @@
 const { app, BrowserWindow, Tray, Menu, ipcMain, screen, globalShortcut, Notification, powerSaveBlocker, powerMonitor, session } = require('electron');
 
-// Tắt GPU compositing để giảm ~300MB RAM GPU/Video khi chạy nền (vẫn giữ software rasterizer cho video/canvas)
-app.commandLine.appendSwitch('disable-gpu');
+// Bật GPU compositing phần cứng để UI & Video mượt 60 FPS (tránh đơ lag do CPU Software Rasterizer)
+// app.commandLine.appendSwitch('disable-gpu');
 // app.commandLine.appendSwitch('disable-software-rasterizer');
-app.commandLine.appendSwitch('disable-gpu-compositing');
+// app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache'); // Tránh lỗi Access Denied khi tạo cache (v4.5.1)
 
@@ -27,6 +27,7 @@ let psBlockerId = null; // Quản lý ID Tiết kiệm năng lượng (v4.2.0)
 let isAiReady = false; // Trạng thái AI Engine đã nạp xong chưa (v6.3.1)
 let isScanning = false; // Cờ đang quét tích cực để không bị READY hạ nhầm priority
 let aiHibernateTimer = null; // Bộ đếm tắt AI khi chạy nền (Plan 1A)
+let isRecoveringRuntime = false; // Cờ chống vòng lặp tự khôi phục Portable khi mất thư mục Temp
 let currentSidecarPriority = null; // Cache mức ưu tiên hiện tại
 
 // --- TRÌNH XỬ LÝ LỖI TOÀN CỤC (v4.2.6) ---
@@ -268,7 +269,7 @@ function compileKeyGuard() {
 function compileUpdater() {
     if (process.platform !== 'win32') return;
     const userDataPath = app.getPath('userData');
-    const exePath = path.join(userDataPath, 'FaceID_Updater.exe'); 
+    const exePath = path.join(userDataPath, 'FaceID_Updater_v2.exe'); 
     
     // TỐI ƯU KHỞI ĐỘNG (v6.3.1): Bỏ qua biên dịch nếu file thực thi đã tồn tại
     if (fs.existsSync(exePath)) {
@@ -598,6 +599,43 @@ function initPython() {
                 return;
             } else {
                 logToFile("CRITICAL: AI EXE NOT FOUND at " + exePath);
+                const portableExe = process.env.PORTABLE_EXECUTABLE_FILE;
+                if (portableExe && fs.existsSync(portableExe) && !isRecoveringRuntime) {
+                    isRecoveringRuntime = true;
+                    logToFile("Attempting Portable self-recovery from: " + portableExe);
+                    if (mainWindow && !mainWindow.isDestroyed()) {
+                        mainWindow.webContents.send('python-result', {
+                            success: false,
+                            status: 'runtime_recovering',
+                            detail: 'Phát hiện file AI tạm bị dọn — Đang tự khôi phục...'
+                        });
+                    }
+                    try {
+                        fs.writeFileSync(path.join(app.getPath('userData'), 'FaceID_Status.tmp'), 'LOCKED');
+                        fs.writeFileSync(path.join(app.getPath('userData'), 'FaceID_Safe_Exit.flag'), 'SAFE_EXIT');
+                    } catch (e) {}
+                    try {
+                        spawn(portableExe, [], {
+                            detached: true,
+                            stdio: 'ignore',
+                            windowsHide: false
+                        }).unref();
+                    } catch (e) {
+                        logToFile("Portable self-recovery spawn error: " + e.message);
+                    }
+                    setTimeout(() => {
+                        manageKeyGuard(false);
+                        globalShortcut.unregisterAll();
+                        app.exit(0);
+                    }, 400);
+                } else if (!isRecoveringRuntime && mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('python-result', {
+                        success: false,
+                        status: 'ai_missing',
+                        detail: 'Không tìm thấy AI Runtime (thư mục Temp đã bị xóa). Vui lòng mở lại ứng dụng.'
+                    });
+                }
+                return;
             }
         }
         
@@ -764,6 +802,7 @@ function createTray() {
             { type: 'separator' },
             { label: 'Thoát hoàn toàn app', click: () => { 
                 mainWindow.show();
+                mainWindow.focus();
                 mainWindow.webContents.send('request-exit-pass'); 
             } }
         ]);
@@ -919,6 +958,7 @@ app.whenReady().then(() => {
     registerShortcut('CommandOrControl+Alt+L', () => {
         if (mainWindow) {
             mainWindow.show();
+            mainWindow.focus();
             mainWindow.webContents.send('request-exit-pass');
         }
     }, "UNLOCK_MASTER");
@@ -1162,6 +1202,12 @@ ipcMain.on('exit-app-verified', () => {
     app.exit(0);
 });
 
+ipcMain.on('cancel-exit-modal', () => {
+    if (!isLocked && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+    }
+});
+
 // --- LỊCH SỬ MỞ KHÓA v4.1.0 ---
 ipcMain.on('record-unlock-history', (event, name) => {
     const historyPath = path.join(app.getPath('userData'), 'unlock_history.json');
@@ -1237,7 +1283,7 @@ function showSystemToast(title, body) {
 }
 
 function checkAndDownloadUpdate() {
-    const updaterExe = path.join(app.getPath('userData'), 'FaceID_Updater.exe');
+    const updaterExe = path.join(app.getPath('userData'), 'FaceID_Updater_v2.exe');
     if (fs.existsSync(updaterExe)) {
         logToFile("Starting C# Updater sidecar with parameters...");
         const currentExe = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');

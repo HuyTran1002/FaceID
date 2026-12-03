@@ -70,6 +70,11 @@ body.app-unlocked .modal-content {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
 }
+body.app-unlocked .modal-content {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+}
 
 body.performance-mode .glass-panel,
 body.performance-mode .modal-content,
@@ -88,9 +93,7 @@ body.performance-mode .guide-container {
 
 /* Glass Panels */
 .glass-panel {
-    background: var(--glass);
-    backdrop-filter: blur(8px); /* TỐI ƯU CPU (v1.1.33) */
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(15, 16, 22, 0.86);
     border: 1px solid var(--glass-border);
     border-radius: 24px;
     padding: 40px;
@@ -98,10 +101,6 @@ body.performance-mode .guide-container {
     box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
     max-width: 500px;
     width: 90%;
-    
-    /* TĂNG TỐC PHẦN CỨNG BẰNG GPU (UI Lag Fix v3.1.5) */
-    will-change: transform, backdrop-filter;
-    transform: translateZ(0);
 }
 
 /* Lock Screen */
@@ -364,8 +363,7 @@ canvas {
     left: 0;
     width: 100%;
     height: 100%;
-    background: rgba(0, 0, 0, 0.8);
-    backdrop-filter: blur(5px);
+    background: rgba(0, 0, 0, 0.82);
     z-index: 100;
     justify-content: center;
     align-items: center;
@@ -376,9 +374,7 @@ canvas {
 }
 
 .modal-content {
-    background: rgba(15, 15, 18, 0.95); /* Đục hơn để che bớt phần sau khi giảm blur */
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(15, 15, 18, 0.96);
     border: 1px solid var(--glass-border);
     border-radius: 24px;
     padding: 30px;
@@ -387,7 +383,6 @@ canvas {
     box-shadow: 0 20px 40px rgba(0, 0, 0, 0.6);
     position: relative;
     animation: slideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1); /* Nhanh hơn & mượt hơn */
-    will-change: transform, opacity; /* TỐI ƯU HIỆU NĂNG CPU (v1.1.33) */
 }
 
 @keyframes slideUp {
@@ -478,7 +473,7 @@ input[type="password"]:focus {
     width: 100%;
     height: 100%;
     pointer-events: none;
-    z-index: 6;
+    z-index: 12;
 }
 
 .hud-target-brackets {
@@ -523,15 +518,14 @@ input[type="password"]:focus {
 /* FLOATING STATUS BADGE */
 .floating-status-badge {
     position: absolute;
-    bottom: 30px;
+    bottom: 14px;
     left: 50%;
     transform: translateX(-50%);
-    background: rgba(0, 0, 0, 0.85);
-    padding: 12px 30px;
+    background: rgba(0, 0, 0, 0.88);
+    padding: 8px 20px;
     border-radius: 20px;
     border: 1px solid var(--glass-border);
-    backdrop-filter: blur(15px);
-    min-width: 300px;
+    min-width: 280px;
     text-align: center;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
     z-index: 15;
@@ -566,10 +560,9 @@ input[type="password"]:focus {
     top: 40px;
     right: 40px;
     width: 260px;
-    background: rgba(10, 10, 12, 0.85);
+    background: rgba(10, 12, 18, 0.90);
     border: 1px solid var(--glass-border);
     border-radius: 24px;
-    backdrop-filter: blur(20px);
     overflow: hidden;
     animation: floatInHUD 1s cubic-bezier(0.19, 1, 0.22, 1);
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
@@ -694,7 +687,7 @@ input[type="password"]:focus {
 }
 
 .bio-stat {
-    background: rgba(0, 0, 0, 0.75);
+    background: rgba(0, 0, 0, 0.82);
     padding: 12px 18px;
     border-radius: 12px;
     border-left: 4px solid var(--primary);
@@ -703,7 +696,6 @@ input[type="password"]:focus {
     color: #fff;
     min-width: 180px;
     box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
-    backdrop-filter: blur(10px);
 }
 
 .pulse-text { 

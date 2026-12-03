@@ -223,19 +223,32 @@ namespace FaceID
                 }
             } catch {}
 
-            string originalExePath = updateParams.ExePath;
-            string escapedNewPath = newExePath.Replace("'", "''");
-            string escapedOriginalPath = originalExePath.Replace("'", "''");
+            foreach (string procName in new[] { "WinBiometricRuntime", "WinSecurityHealthGuard_v2" })
+            {
+                try
+                {
+                    foreach (Process p in Process.GetProcessesByName(procName))
+                    {
+                        p.Kill();
+                        p.WaitForExit(2000);
+                    }
+                } catch {}
+            }
 
-            string psCommand = string.Format("Start-Sleep -s 1; $success = $false; for ($i=1; $i -le 20; $i++) {{ try {{ Copy-Item -Path '{0}' -Destination '{1}' -Force -ErrorAction Stop; $success = $true; break; }} catch {{ Start-Sleep -s 1; }} }}; if ($success) {{ Start-Process -FilePath '{1}'; }}; Remove-Item -Path '{0}';", 
-                escapedNewPath, escapedOriginalPath);
+            string originalExePath = updateParams.ExePath;
+            string installDir = Path.GetDirectoryName(originalExePath) ?? "";
+
+            // NSIS yêu cầu /D= ở cuối cùng và không bọc ngoặc kép
+            string cmdArgs = string.Format(
+                "/c timeout /t 1 /nobreak >nul & start \"\" /wait \"{0}\" /S /D={1}& start \"\" \"{2}\" & del /f /q \"{0}\"",
+                newExePath, installDir, originalExePath);
 
             Process.Start(new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                Arguments = string.Format("-NoProfile -WindowStyle Hidden -Command \"{0}\"", psCommand),
+                FileName = "cmd.exe",
+                Arguments = cmdArgs,
                 UseShellExecute = true,
-                Verb = "runas"
+                WindowStyle = ProcessWindowStyle.Hidden
             });
             
             Application.Exit();

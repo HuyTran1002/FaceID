@@ -1,6 +1,6 @@
 {
   "name": "faceid",
-  "version": "6.4.0",
+  "version": "6.5.0",
   "description": "FaceID Security Pro Screen Lock",
   "main": "main.js",
   "scripts": {
@@ -17,9 +17,18 @@
       "output": "dist"
     },
     "win": {
-      "target": "portable",
+      "target": "nsis",
       "icon": "assets/icon.png",
-      "artifactName": "WindowsSecurityService.exe"
+      "artifactName": "WindowsSecurityService_Setup.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "FaceID Security",
+      "runAfterFinish": true
     },
     "extraResources": [
       "python_core/**/*",

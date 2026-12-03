@@ -72,15 +72,27 @@ window.addEventListener('DOMContentLoaded', () => {
                 const primaryBtn = activeModal.querySelector('.primary-btn');
                 if (primaryBtn) primaryBtn.click();
             }
-        } else if (e.key === 'Escape' && isProcessing) {
-            stopScan();
+        } else if (e.key === 'Escape') {
+            if (isProcessing) {
+                stopScan();
+            } else if (document.getElementById('password-modal')?.classList.contains('active')) {
+                closeModal('password-modal');
+                if (currentAuthAction === 'exit' && !isLocked) {
+                    ipcRenderer.send('cancel-exit-modal');
+                }
+            }
         }
     });
 
     // Trình lắng nghe sự kiện nút bấm (v2.3.2.1)
     document.getElementById('save-settings-btn')?.addEventListener('click', saveAdvancedSettings);
     document.getElementById('close-management-btn')?.addEventListener('click', () => closeModal('management-modal'));
-    document.getElementById('close-modal-btn')?.addEventListener('click', () => closeModal('password-modal'));
+    document.getElementById('close-modal-btn')?.addEventListener('click', () => {
+        closeModal('password-modal');
+        if (currentAuthAction === 'exit' && !isLocked) {
+            ipcRenderer.send('cancel-exit-modal');
+        }
+    });
     document.getElementById('close-notification-btn')?.addEventListener('click', () => closeModal('notification-modal'));
     document.getElementById('cancel-scan-btn')?.addEventListener('click', stopScan);
     
@@ -135,11 +147,7 @@ async function requestCameraStreamWithFallback() {
     for (const d of devices) {
         constraintCandidates.push({
             label: d.label,
-            constraints: { video: { deviceId: { exact: d.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }, audio: false }
-        });
-        constraintCandidates.push({
-            label: d.label,
-            constraints: { video: { deviceId: { exact: d.deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false }
+            constraints: { video: { deviceId: { exact: d.deviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, max: 30 } }, audio: false }
         });
         constraintCandidates.push({
             label: d.label,
@@ -310,111 +318,83 @@ function drawCameraOverlay(result) {
         overlayCanvas.height = ch;
     }
     octx.clearRect(0, 0, cw, ch);
+    if (!result) return;
 
-    if (!result || !result.features) return;
-    const f = result.features;
-    const vw = video.videoWidth || 640;
-    const vh = video.videoHeight || 480;
-
-    // Phép chiếu chuẩn khớp object-fit: cover trên #video (lưu ý frame gửi Python đã mirror sẵn)
-    const scale = Math.max(cw / vw, ch / vh);
-    const drawnW = vw * scale;
-    const drawnH = vh * scale;
-    const offsetX = (cw - drawnW) / 2;
-    const offsetY = (ch - drawnH) / 2;
-    const mapX = (nx) => offsetX + nx * drawnW;
-    const mapY = (ny) => offsetY + ny * drawnH;
-
-    const color = getOverlayColor(result);
-
-    // 1. Vẽ lưới khuôn mặt tinh gọn trực tiếp trên video
-    const drawOverlayPath = (pts, close = false, lw = 1.2, alpha = 0.55) => {
-        if (!pts || pts.length < 2) return;
-        octx.save();
-        octx.strokeStyle = color;
-        octx.globalAlpha = alpha;
-        octx.lineWidth = lw;
-        octx.beginPath();
-        octx.moveTo(mapX(pts[0][0]), mapY(pts[0][1]));
-        for (let i = 1; i < pts.length; i++) {
-            octx.lineTo(mapX(pts[i][0]), mapY(pts[i][1]));
-        }
-        if (close) octx.closePath();
-        octx.stroke();
-        octx.restore();
-    };
-
-    if (f.silhouette) drawOverlayPath(f.silhouette, true, 1.0, 0.35);
-    if (f.left_eye) drawOverlayPath(f.left_eye, true, 1.3, 0.75);
-    if (f.right_eye) drawOverlayPath(f.right_eye, true, 1.3, 0.75);
-    if (f.iris?.left) drawOverlayPath(f.iris.left, true, 1.2, 0.9);
-    if (f.iris?.right) drawOverlayPath(f.iris.right, true, 1.2, 0.9);
-
-    // 2. Vẽ Tech Bounding Box 4 góc quanh khuôn mặt
-    if (Array.isArray(f.bbox) && f.bbox.length === 4) {
-        const bx1 = Math.max(8, mapX(f.bbox[0]));
-        const by1 = Math.max(8, mapY(f.bbox[1]));
-        const bx2 = Math.min(cw - 8, mapX(f.bbox[2]));
-        const by2 = Math.min(ch - 8, mapY(f.bbox[3]));
-        const bw = Math.max(20, bx2 - bx1);
-        const bh = Math.max(20, by2 - by1);
-        const corner = Math.min(26, bw * 0.22, bh * 0.22);
-
-        octx.save();
-        octx.strokeStyle = color;
-        octx.lineWidth = 2.5;
-        octx.shadowBlur = 10;
-        octx.shadowColor = color;
-
-        // Khung mờ toàn vùng mặt
-        octx.globalAlpha = 0.18;
-        octx.strokeRect(bx1, by1, bw, bh);
-
-        // 4 góc ngắm sắc nét
-        octx.globalAlpha = 0.95;
-        octx.beginPath();
-        octx.moveTo(bx1, by1 + corner); octx.lineTo(bx1, by1); octx.lineTo(bx1 + corner, by1);
-        octx.moveTo(bx2 - corner, by1); octx.lineTo(bx2, by1); octx.lineTo(bx2, by1 + corner);
-        octx.moveTo(bx1, by2 - corner); octx.lineTo(bx1, by2); octx.lineTo(bx1 + corner, by2);
-        octx.moveTo(bx2 - corner, by2); octx.lineTo(bx2, by2); octx.lineTo(bx2, by2 - corner);
-        octx.stroke();
-
-        // Nhãn trạng thái phía trên khung mặt
-        let label = '';
-        if (isRegistering) {
-            label = `SCULPTING ${result.progress || 0}%`;
-        } else if (result.status === 'spoofing_detected') {
-            label = 'SPOOF DETECTED';
-        } else if (result.status === 'blink_required') {
-            label = `${(result.match || 'USER').toUpperCase()} • CHỚP MẮT`;
-        } else if (result.status === 'success') {
-            label = `${(result.match || 'USER').toUpperCase()} • ${result.similarity ? result.similarity.toFixed(1) + '%' : 'OK'}`;
-        } else if (result.status === 'unknown') {
-            label = `UNKNOWN • ${result.similarity ? result.similarity.toFixed(1) + '%' : 'DENIED'}`;
-        } else if (result.candidate_valid && result.match) {
-            label = `${result.match.toUpperCase()} • ${(result.similarity || 0).toFixed(1)}%`;
-        } else {
-            label = `SCANNING${result.similarity ? ' • ' + result.similarity.toFixed(1) + '%' : '...'}`;
-        }
-
-        octx.shadowBlur = 0;
-        octx.font = 'bold 12px Orbitron, sans-serif';
-        const textW = octx.measureText(label).width;
-        const padX = 10;
-        const badgeW = textW + padX * 2;
-        const badgeH = 22;
-        const badgeX = Math.max(8, Math.min(cw - badgeW - 8, bx1));
-        const badgeY = by1 > 34 ? by1 - badgeH - 6 : by1 + 6;
-
-        octx.fillStyle = 'rgba(5, 10, 15, 0.82)';
-        octx.fillRect(badgeX, badgeY, badgeW, badgeH);
-        octx.strokeStyle = color;
-        octx.lineWidth = 1;
-        octx.strokeRect(badgeX, badgeY, badgeW, badgeH);
-        octx.fillStyle = color;
-        octx.fillText(label, badgeX + padX, badgeY + 15);
-        octx.restore();
+    let color = result.oval_aligned && result.status === 'verifying' ? '#00ff88' : getOverlayColor(result);
+    let vignetteColor = 'rgba(0, 5, 12, 0.45)';
+    if (result.flash_color === 'red') {
+        vignetteColor = 'rgba(255, 24, 56, 0.92)';
+        color = '#ff3b5c';
+    } else if (result.flash_color === 'blue') {
+        vignetteColor = 'rgba(24, 96, 255, 0.92)';
+        color = '#3b8cff';
     }
+
+    // --- BANK-GRADE OVAL eKYC HUD (KHÔNG CHE MẶT/MẮT/MIỆNG) ---
+    const ovalScale = result.oval_scale || 1.0;
+    const cx = cw * 0.5;
+    const cy = ch * 0.47;
+    const baseRx = Math.min(cw * 0.23, ch * 0.28);
+    const baseRy = Math.min(ch * 0.36, baseRx * 1.38);
+    const rx = Math.min(cw * 0.42, baseRx * ovalScale);
+    const ry = Math.min(ch * 0.44, baseRy * ovalScale);
+
+    // Vùng ngoài Oval: tối nhẹ khi bình thường, hoặc phát sáng đỏ/xanh khi Screen Flash eKYC
+    octx.save();
+    octx.fillStyle = vignetteColor;
+    octx.beginPath();
+    octx.rect(0, 0, cw, ch);
+    octx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2, true);
+    octx.fill();
+
+    // Viền Oval chuẩn eKYC
+    octx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+    octx.lineWidth = 3;
+    octx.beginPath();
+    octx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    octx.stroke();
+
+    // Vòng tiến độ quanh Oval
+    const pct = Math.max(0, Math.min(100, result.progress || (result.status === 'success' ? 100 : 12))) / 100;
+    octx.strokeStyle = color;
+    octx.lineWidth = 4;
+    octx.lineCap = 'round';
+    octx.beginPath();
+    octx.ellipse(cx, cy, rx, ry, 0, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pct);
+    octx.stroke();
+
+    // Nhãn hướng dẫn ngắn gọn PHÍA TRÊN Oval (không bao giờ che mặt)
+    let label = 'NHÌN THẲNG VÀO KHUNG';
+    if (isRegistering) {
+        label = `ĐANG ĐĂNG KÝ • ${result.progress || 0}%`;
+    } else if (result.status === 'spoofing_detected') {
+        label = 'PHÁT HIỆN GIẢ MẠO';
+    } else if (result.status === 'unknown') {
+        label = `KHÔNG KHỚP${result.similarity ? ' • ' + result.similarity.toFixed(1) + '%' : ''}`;
+    } else if (result.status === 'blink_required') {
+        label = result.challenge_label || 'CHỚP MẮT';
+    } else if (result.status === 'success') {
+        label = `${(result.match || 'USER').toUpperCase()} • ${result.similarity ? result.similarity.toFixed(1) + '%' : 'OK'}`;
+    } else if (result.oval_aligned) {
+        label = 'GIỮ YÊN...';
+    }
+
+    octx.font = 'bold 12px Orbitron, sans-serif';
+    const textW = octx.measureText(label).width;
+    const padX = 12;
+    const badgeW = textW + padX * 2;
+    const badgeH = 24;
+    const badgeX = Math.max(8, Math.min(cw - badgeW - 8, cx - badgeW / 2));
+    const badgeY = Math.max(10, cy - ry - badgeH - 10);
+
+    octx.fillStyle = 'rgba(5, 10, 15, 0.85)';
+    octx.fillRect(badgeX, badgeY, badgeW, badgeH);
+    octx.strokeStyle = color;
+    octx.lineWidth = 1.2;
+    octx.strokeRect(badgeX, badgeY, badgeW, badgeH);
+    octx.fillStyle = color;
+    octx.fillText(label, badgeX + padX, badgeY + 16);
+    octx.restore();
 }
 
 // --- SKETCHING LOGIC V2.3.4 (PRO MASTER) ---
@@ -755,7 +735,7 @@ function sendFrameToPython() {
         }
     }, 8000);
     
-    const targetWidth = 640;
+    const targetWidth = 480;
     const scale = targetWidth / video.videoWidth;
     const targetHeight = Math.round(video.videoHeight * scale);
     
@@ -779,7 +759,7 @@ function sendFrameToPython() {
     
     ipcRenderer.send('process-image', {
         mode: isRegistering ? 'register' : 'detect',
-        image_data: sharedScanCanvas.toDataURL('image/jpeg', 0.6), // 0.6 compression is enough
+        image_data: sharedScanCanvas.toDataURL('image/jpeg', 0.75), // Fast IPC + sharp enough for LBP/FFT & ResNet
         faceName: currentRegisteringName,
         user_data_path: USER_DATA_PATH
     });
@@ -806,6 +786,17 @@ ipcRenderer.on('python-result', (event, result) => {
     }
 
     if (result.status === "reset_ok" || result.status === "shutdown_ok") {
+        return;
+    }
+
+    if (result.status === "runtime_recovering") {
+        updateUIStatus(result.detail || "ĐANG KHÔI PHỤC AI RUNTIME...");
+        return;
+    }
+
+    if (result.status === "ai_missing") {
+        showNotification("LỖI AI RUNTIME", result.detail || "Không tìm thấy AI Runtime.");
+        stopScan();
         return;
     }
 
@@ -849,7 +840,7 @@ ipcRenderer.on('python-result', (event, result) => {
         }
 
         // --- DYNAMIC AI TURBO MODE v4.2.0 + ANTI-SPOOFING v6.0 ---
-        if (result.candidate_valid || result.status === "verifying" || result.status === "blink_required") {
+        if (result.candidate_valid || result.status === "verifying" || result.status === "blink_required" || result.status === "sculpting") {
             currentFPS = 24; 
         } else if (result.status === "spoofing_detected") {
             currentFPS = 5; // Giảm FPS khi phát hiện spoofing
@@ -898,8 +889,10 @@ ipcRenderer.on('python-result', (event, result) => {
             scanScreen.classList.add('blink-prompt');
             scanScreen.classList.remove('spoofing-alert');
             
+            const chLabel = result.challenge_label || 'CHỚP MẮT';
+            const chIcon = result.flash_color ? '💡' : (result.challenge_type === 'turn_left' ? '⬅️' : (result.challenge_type === 'turn_right' ? '➡️' : '👁️'));
             if (progressBar) progressBar.style.width = (result.progress || 0) + '%';
-            if (completionText) completionText.innerText = '👁️';
+            if (completionText) completionText.innerText = chIcon;
             
             // Hiển thị profile nếu có
             if (result.profile_img) {
@@ -911,7 +904,7 @@ ipcRenderer.on('python-result', (event, result) => {
                 const badge = document.getElementById('match-name-badge');
                 if (imgEl && result.profile_img) imgEl.src = `data:image/jpeg;base64,${result.profile_img}`;
                 if (badge) {
-                    badge.innerText = result.match ? `👁️ ${result.match.toUpperCase()}` : "👁️ CHỚP MẮT";
+                    badge.innerText = result.match ? `${chIcon} ${result.match.toUpperCase()} (${chLabel})` : `${chIcon} ${chLabel}`;
                     badge.classList.remove('searching-blink');
                 }
                 scanScreen.classList.add('matching');
