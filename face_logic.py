@@ -20,16 +20,42 @@ from mediapipe.tasks import python
 # pyrefly: ignore [missing-import]
 from mediapipe.tasks.python import vision
 # pyrefly: ignore [missing-import]
-# Lazy loading face_recognition to achieve sub-second startup
-_face_recognition = None
-def get_face_recognition():
-    global _face_recognition
-    if _face_recognition is None:
-        log_status("TRACE", "Lazy loading face_recognition engine...")
-        import face_recognition as fr
-        _face_recognition = fr
-        log_status("TRACE", "face_recognition engine loaded.")
-    return _face_recognition
+# Lazy loading InsightFace ArcFace ONNX (w600k_mbf.onnx, 512-D, ~15-25ms CPU)
+_arcface_session = None
+_arcface_input_name = None
+
+def get_arcface_model_path():
+    if getattr(sys, 'frozen', False):
+        base_path = os.path.dirname(sys.executable)
+        candidates = [
+            os.path.join(base_path, '..', '..', 'models', 'w600k_mbf.onnx'),
+            os.path.join(base_path, 'models', 'w600k_mbf.onnx'),
+            os.path.join(os.path.dirname(base_path), 'models', 'w600k_mbf.onnx'),
+            os.path.join(os.getcwd(), 'models', 'w600k_mbf.onnx'),
+            os.path.join(os.getcwd(), 'resources', 'models', 'w600k_mbf.onnx')
+        ]
+        for c in candidates:
+            if os.path.exists(c):
+                return os.path.abspath(c)
+        return os.path.join(base_path, 'models', 'w600k_mbf.onnx')
+    return os.path.join(os.path.dirname(__file__), 'models', 'w600k_mbf.onnx')
+
+def get_arcface_session():
+    global _arcface_session, _arcface_input_name
+    if _arcface_session is None:
+        log_status("TRACE", "Lazy loading ArcFace ONNX engine...")
+        import onnxruntime as ort
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        _arcface_session = ort.InferenceSession(
+            get_arcface_model_path(),
+            sess_options=opts,
+            providers=['CPUExecutionProvider']
+        )
+        _arcface_input_name = _arcface_session.get_inputs()[0].name
+        log_status("TRACE", "ArcFace ONNX engine loaded.")
+    return _arcface_session, _arcface_input_name
 
 import uuid
 from datetime import datetime
@@ -74,7 +100,15 @@ scan_state = {
         "base_fh": 0.4,
         "flash_seq": ["red", "blue"],
         "flash_phase_start": 0.0,
-        "flash_samples": {"red": [], "blue": []}
+        "flash_samples": {"red": [], "blue": []},
+        "prev_center": None
+    },
+    "reg_ekyc": {
+        "step": 0,
+        "hold_streak": 0,
+        "base_yaw": 0.5,
+        "base_pitch": 0.56,
+        "templates": []
     },
     # --- ANTI-SPOOFING STATE v6.0 ---
     "liveness": {
@@ -341,7 +375,15 @@ def reset_scan_state():
         "base_fh": 0.4,
         "flash_seq": ["red", "blue"],
         "flash_phase_start": 0.0,
-        "flash_samples": {"red": [], "blue": []}
+        "flash_samples": {"red": [], "blue": []},
+        "prev_center": None
+    }
+    scan_state["reg_ekyc"] = {
+        "step": 0,
+        "hold_streak": 0,
+        "base_yaw": 0.5,
+        "base_pitch": 0.56,
+        "templates": []
     }
     reset_liveness_state()
 
@@ -382,6 +424,68 @@ def get_stabilized_img(img):
     # CLAHE + Gamma đã mang lại độ tương phản hoàn hảo cho ResNet feature extraction.
     return enhanced
 
+def align_face_roi(raw_img, landmarks, w, h, x1, y1, x2, y2):
+    """Xoay phẳng vùng mặt theo trục 2 góc mắt ngoài (33, 263) để dlib trích xuất ổn định dù ngồi nghiêng/lệch."""
+    p1 = (landmarks[33].x * w, landmarks[33].y * h)
+    p2 = (landmarks[263].x * w, landmarks[263].y * h)
+    if p1[0] > p2[0]:
+        p1, p2 = p2, p1
+    angle = float(np.degrees(np.arctan2(p2[1] - p1[1], p2[0] - p1[0])))
+    if abs(angle) < 2.0 or abs(angle) > 35.0:
+        return raw_img[y1:y2, x1:x2]
+    cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+    M = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+    rotated = cv2.warpAffine(raw_img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    aligned = rotated[y1:y2, x1:x2]
+    return aligned if aligned.size > 0 else raw_img[y1:y2, x1:x2]
+
+_ARCFACE_DST = np.array([
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+], dtype=np.float32)
+
+def align_arcface_112(raw_img, landmarks, w, h):
+    """Căn chỉnh 5 điểm chuẩn ArcFace (112x112) từ MediaPipe landmarks."""
+    eye1 = ((landmarks[33].x + landmarks[133].x) * 0.5 * w, (landmarks[33].y + landmarks[133].y) * 0.5 * h)
+    eye2 = ((landmarks[362].x + landmarks[263].x) * 0.5 * w, (landmarks[362].y + landmarks[263].y) * 0.5 * h)
+    eye_l, eye_r = (eye1, eye2) if eye1[0] <= eye2[0] else (eye2, eye1)
+    nose = (landmarks[1].x * w, landmarks[1].y * h)
+    m1 = (landmarks[61].x * w, landmarks[61].y * h)
+    m2 = (landmarks[291].x * w, landmarks[291].y * h)
+    mouth_l, mouth_r = (m1, m2) if m1[0] <= m2[0] else (m2, m1)
+    src = np.array([eye_l, eye_r, nose, mouth_l, mouth_r], dtype=np.float32)
+    M, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST, method=cv2.LMEDS)
+    if M is None:
+        return None
+    return cv2.warpAffine(raw_img, M, (112, 112), flags=cv2.INTER_LINEAR, borderValue=0)
+
+def extract_arcface_embedding(raw_img, landmarks, w, h):
+    """Trích xuất vector 512-D chuẩn hóa L2 bằng ArcFace MobileFaceNet ONNX."""
+    aligned = align_arcface_112(raw_img, landmarks, w, h)
+    if aligned is None or aligned.size == 0:
+        return None
+    stabilized = get_stabilized_img(aligned)
+    rgb = cv2.cvtColor(stabilized, cv2.COLOR_BGR2RGB).astype(np.float32)
+    blob = ((rgb - 127.5) / 127.5).transpose(2, 0, 1)[np.newaxis, ...]
+    sess, inp_name = get_arcface_session()
+    emb = sess.run(None, {inp_name: blob})[0][0].astype(np.float32)
+    norm = float(np.linalg.norm(emb))
+    if norm < 1e-6:
+        return None
+    return emb / norm
+
+def cosine_distances(known_encs, cur_enc):
+    """Khoảng cách cosine (1 - cos_sim) giữa kho vector 512-D và vector hiện tại."""
+    if not known_encs:
+        return np.array([], dtype=np.float32)
+    mat = np.asarray(known_encs, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8
+    mat = mat / norms
+    return 1.0 - np.dot(mat, cur_enc.astype(np.float32))
+
 def calculate_pitch_cleanroom(landmarks, w, h):
     bridge = landmarks[6].y * h
     inner_eyes_y = (landmarks[133].y + landmarks[362].y) / 2 * h
@@ -398,6 +502,17 @@ def compute_yaw_pos(landmarks):
     if span < 1e-4:
         return 0.5
     return (landmarks[1].x - x_left) / span
+
+def compute_pitch_pos(landmarks):
+    """Tỉ lệ vị trí dọc của chóp mũi giữa trán (10) và cằm (152).
+    Ngước lên → giảm (<= base - 0.055), Cúi xuống → tăng (>= base + 0.055).
+    """
+    y_top = landmarks[10].y
+    y_bot = landmarks[152].y
+    span = y_bot - y_top
+    if span < 1e-4:
+        return 0.56
+    return (landmarks[1].y - y_top) / span
 
 def sample_skin_rb(raw_img, landmarks, w, h):
     """Đo độ lệch kênh màu (R - B) riêng cho 3 vùng da (má trái, má phải, trán)."""
@@ -435,18 +550,19 @@ def select_diverse_templates(encodings, k=5):
         selected_idx.append(int(np.argmax(min_dists)))
     return [arr[i].tolist() for i in selected_idx]
 
-def build_known_bank(reg):
-    """Trả về (known_encs, owner_objs) hỗ trợ cả legacy `model` lẫn multi-template `models`."""
+def build_known_bank(reg, expected_dim=512):
+    """Trả về (known_encs, owner_objs) lọc đúng vector 512-D ArcFace."""
     encs = []
     owners = []
     for f in reg:
         templates = f.get('models')
         if templates and isinstance(templates, list) and len(templates) > 0:
             for t in templates:
-                encs.append(np.array(t))
-                owners.append(f)
-        elif 'model' in f:
-            encs.append(np.array(f['model']))
+                if len(t) == expected_dim:
+                    encs.append(np.array(t, dtype=np.float32))
+                    owners.append(f)
+        elif 'model' in f and len(f['model']) == expected_dim:
+            encs.append(np.array(f['model'], dtype=np.float32))
             owners.append(f)
     return encs, owners
 
@@ -688,7 +804,7 @@ while True:
         if roi.size == 0: continue
 
         # --- BANK-GRADE eKYC STATE MACHINE (ALIGN -> VERIFY_ID -> LIVENESS -> CONFIRM) ---
-        current_threshold = 0.38 if mouth_occluded else 0.42
+        current_threshold = 0.46 if mouth_occluded else 0.52
         if mode == 'detect':
             ekyc = scan_state["ekyc"]
             yaw_pos = compute_yaw_pos(landmarks)
@@ -715,6 +831,20 @@ while True:
                         "detail": "Hết thời gian xác thực — Nhìn thẳng để thử lại"
                     }), flush=True)
                     continue
+
+                prev_c = ekyc.get("prev_center")
+                if prev_c and float(np.hypot(cx - prev_c[0], cy - prev_c[1])) > 0.25:
+                    reset_scan_state()
+                    print(json.dumps({
+                        "success": True,
+                        "status": "spoofing_detected",
+                        "flash_color": None,
+                        "features": features,
+                        "pitch": pitch,
+                        "detail": "⚠️ PHÁT HIỆN CHUYỂN ĐỘNG BẤT THƯỜNG — THỬ LẠI!"
+                    }), flush=True)
+                    continue
+                ekyc["prev_center"] = (cx, cy)
 
                 liveness_result = run_liveness_check(
                     roi, landmarks, w, h, scan_state["liveness"],
@@ -856,10 +986,8 @@ while True:
                         }), flush=True)
                         continue
 
-                    roi_stabilized = get_stabilized_img(roi)
-                    rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
-                    re_encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
-                    if not re_encs:
+                    re_enc = extract_arcface_embedding(raw_img, landmarks, w, h)
+                    if re_enc is None:
                         print(json.dumps({
                             "success": True,
                             "status": "blink_required",
@@ -882,8 +1010,9 @@ while True:
                     reg = get_faces(user_data_path)
                     cand_obj = next((f for f in reg if f.get('name') == ekyc["candidate"]), None)
                     cand_encs, _ = build_known_bank([cand_obj]) if cand_obj else ([], [])
-                    re_dist = float(min(get_face_recognition().face_distance(cand_encs, re_encs[0]))) if cand_encs else 1.0
-                    re_limit = ekyc["threshold"] + 0.03
+                    re_dists = cosine_distances(cand_encs, re_enc) if cand_encs else np.array([], dtype=np.float32)
+                    re_dist = float(np.min(re_dists)) if len(re_dists) > 0 else 1.0
+                    re_limit = ekyc["threshold"] + 0.04
 
                     if re_dist > re_limit:
                         reset_scan_state()
@@ -955,15 +1084,21 @@ while True:
                     }), flush=True)
                     continue
 
+                prev_c = ekyc.get("prev_center")
+                move_dist = float(np.hypot(cx - prev_c[0], cy - prev_c[1])) if prev_c else 0.0
+                ekyc["prev_center"] = (cx, cy)
+
                 guide = None
-                if fh < 0.24:
-                    guide = "ĐƯA MẶT GẦN CAMERA HƠN"
-                elif fh > 0.88:
-                    guide = "ĐƯA MẶT RA XA MỘT CHÚT"
-                elif abs(cx - 0.5) > 0.22 or abs(cy - 0.5) > 0.24:
-                    guide = "ĐƯA KHUÔN MẶT VÀO GIỮA KHUNG"
-                elif abs(yaw_pos - 0.5) > 0.12:
-                    guide = "NHÌN THẲNG VÀO CAMERA"
+                if nx1 < 0.015 or nx2 > 0.985 or ny1 < 0.015 or ny2 > 0.985:
+                    guide = "GIỮ TOÀN BỘ KHUÔN MẶT TRONG CAMERA"
+                elif fh < 0.16:
+                    guide = "NGỒI GẦN CAMERA HƠN MỘT CHÚT"
+                elif fh > 0.92:
+                    guide = "LÙI RA XA CAMERA MỘT CHÚT"
+                elif abs(yaw_pos - 0.5) > 0.16:
+                    guide = "HƯỚNG MẶT VỀ PHÍA CAMERA"
+                elif move_dist > 0.035:
+                    guide = "GIỮ YÊN KHUÔN MẶT..."
 
                 if guide:
                     ekyc["align_streak"] = 0
@@ -995,16 +1130,29 @@ while True:
 
                 ekyc["stage"] = "VERIFY_ID"
 
-            # --- STAGE 2: VERIFY_ID (Chạy dlib 1 lần duy nhất khi mặt đã thẳng) ---
+            # --- STAGE 2: VERIFY_ID (Chạy ArcFace 512-D 1 lần duy nhất khi mặt đã thẳng) ---
             reg = get_faces(user_data_path)
             if not reg:
                 print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
                 continue
 
-            roi_stabilized = get_stabilized_img(roi)
-            rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
-            encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
-            if not encs:
+            known_encs, owners = build_known_bank(reg)
+            if not known_encs:
+                print(json.dumps({
+                    "success": True,
+                    "status": "unknown",
+                    "candidate_valid": False,
+                    "progress": 0,
+                    "ekyc_stage": "ALIGN",
+                    "oval_aligned": False,
+                    "features": features,
+                    "pitch": pitch,
+                    "detail": "⚠️ Đã nâng cấp ArcFace AI 512-D — Vui lòng ĐĂNG KÝ LẠI khuôn mặt!"
+                }), flush=True)
+                continue
+
+            cur_enc = extract_arcface_embedding(raw_img, landmarks, w, h)
+            if cur_enc is None:
                 ekyc["stage"] = "ALIGN"
                 ekyc["align_streak"] = 0
                 print(json.dumps({
@@ -1019,11 +1167,9 @@ while True:
                 }), flush=True)
                 continue
 
-            cur_enc = encs[0]
-            known_encs, owners = build_known_bank(reg)
-            dists = get_face_recognition().face_distance(known_encs, cur_enc) if known_encs else []
-            min_dist = float(min(dists)) if len(dists) > 0 else 1.0
-            similarity_pct = round(max(0.0, (1.0 - min_dist ** 3)) * 100.0, 2)
+            dists = cosine_distances(known_encs, cur_enc)
+            min_dist = float(np.min(dists)) if len(dists) > 0 else 1.0
+            similarity_pct = round(max(0.0, min(100.0, (1.0 - min_dist) * 100.0)), 1)
             match_idx = int(np.argmin(dists)) if len(dists) > 0 else 0
             user_obj = owners[match_idx]
             ekyc["id_attempts"] += 1
@@ -1097,85 +1243,152 @@ while True:
                 continue
 
         elif mode == 'register':
-            scan_state["reg_frame_tick"] = scan_state.get("reg_frame_tick", 0) + 1
-            if scan_state["reg_frame_tick"] % 3 != 1 and len(scan_state["encodings"]) > 0:
-                frame_count = len(scan_state["encodings"])
-                p_range = (max(scan_state["angles"]) - min(scan_state["angles"])) if scan_state["angles"] else 0.0
-                req_range = 10.0 if mouth_occluded else 15.0
-                prog = int((min((p_range / req_range) * 100, 100) + min((frame_count / 15) * 100, 100)) / 2)
-                print(json.dumps({"success": True, "status": "sculpting", "progress": prog, "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
+            rekyc = scan_state["reg_ekyc"]
+            yaw_pos = compute_yaw_pos(landmarks)
+            pitch_pos = compute_pitch_pos(landmarks)
+            steps_meta = [
+                ("1/5 • NHÌN THẲNG", "1/5 • NHÌN THẲNG VÀO KHUNG OVAL"),
+                ("2/5 • QUAY TRÁI", "2/5 • ⬅️ QUAY NHẸ ĐẦU SANG TRÁI"),
+                ("3/5 • QUAY PHẢI", "3/5 • ➡️ QUAY NHẸ ĐẦU SANG PHẢI"),
+                ("4/5 • NGƯỚC LÊN", "4/5 • ⬆️ NGƯỚC NHẸ ĐẦU LÊN"),
+                ("5/5 • CÚI XUỐNG", "5/5 • ⬇️ CÚI NHẸ ĐẦU XUỐNG"),
+            ]
+            step = min(rekyc["step"], 4)
+            step_label, step_prompt = steps_meta[step]
+
+            angle_ok = False
+            if step == 0:
+                angle_ok = abs(yaw_pos - 0.5) <= 0.14
+            elif step == 1:
+                angle_ok = (yaw_pos - rekyc["base_yaw"]) <= -0.085
+            elif step == 2:
+                angle_ok = (yaw_pos - rekyc["base_yaw"]) >= 0.085
+            elif step == 3:
+                angle_ok = (pitch_pos - rekyc["base_pitch"]) <= -0.055
+            elif step == 4:
+                angle_ok = (pitch_pos - rekyc["base_pitch"]) >= 0.055
+
+            if not angle_ok:
+                rekyc["hold_streak"] = 0
+                print(json.dumps({
+                    "success": True,
+                    "status": "sculpting",
+                    "progress": step * 20,
+                    "oval_aligned": False,
+                    "reg_label": step_label,
+                    "detail": step_prompt,
+                    "features": features,
+                    "pitch": pitch,
+                    "cleanroom_mode": mouth_occluded
+                }), flush=True)
                 continue
 
-            roi_stabilized = get_stabilized_img(roi)
-            rgb_roi = np.ascontiguousarray(cv2.cvtColor(roi_stabilized, cv2.COLOR_BGR2RGB))
-            encs = get_face_recognition().face_encodings(rgb_roi, [(0, rgb_roi.shape[1], rgb_roi.shape[0], 0)])
-            if not encs:
-                print(json.dumps({"success": True, "status": "sculpting", "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
+            rekyc["hold_streak"] += 1
+            if step == 0 and rekyc["hold_streak"] < 2:
+                print(json.dumps({
+                    "success": True,
+                    "status": "sculpting",
+                    "progress": 10,
+                    "oval_aligned": True,
+                    "reg_label": step_label,
+                    "detail": "GIỮ YÊN KHUÔN MẶT...",
+                    "features": features,
+                    "pitch": pitch,
+                    "cleanroom_mode": mouth_occluded
+                }), flush=True)
                 continue
-            cur_enc = encs[0]
 
-            # --- SOFTEN ANTI-COLLISION v4.2.0 ---
+            cur_enc = extract_arcface_embedding(raw_img, landmarks, w, h)
+            if cur_enc is None:
+                print(json.dumps({
+                    "success": True,
+                    "status": "sculpting",
+                    "progress": step * 20,
+                    "oval_aligned": True,
+                    "reg_label": step_label,
+                    "detail": step_prompt,
+                    "features": features,
+                    "pitch": pitch,
+                    "cleanroom_mode": mouth_occluded
+                }), flush=True)
+                continue
+
             reg = get_faces(user_data_path)
-            if reg:
-                known_encs, owners = build_known_bank(reg)
-                dists = get_face_recognition().face_distance(known_encs, cur_enc) if known_encs else []
-                if len(dists) > 0 and min(dists) < 0.30: 
-                    match_idx = int(np.argmin(dists))
-                    match_name = owners[match_idx]['name']
-                    print(json.dumps({"success": False, "status": "duplicate_face", "match": match_name, "features": features}), flush=True)
-                    continue
+            if step == 0:
+                if reg:
+                    known_encs, owners = build_known_bank(reg)
+                    dists = cosine_distances(known_encs, cur_enc) if known_encs else np.array([], dtype=np.float32)
+                    if len(dists) > 0 and float(np.min(dists)) < 0.52:
+                        match_idx = int(np.argmin(dists))
+                        match_name = owners[match_idx]['name']
+                        print(json.dumps({"success": False, "status": "duplicate_face", "match": match_name, "features": features}), flush=True)
+                        reset_scan_state()
+                        continue
+                rekyc["base_yaw"] = yaw_pos
+                rekyc["base_pitch"] = pitch_pos
+                scan_state["best_reg_frame"] = cv2.cvtColor(align_face_roi(raw_img, landmarks, w, h, x1, y1, x2, y2), cv2.COLOR_BGR2RGB)
 
-            scan_state["encodings"].append(cur_enc.tolist()); scan_state["angles"].append(pitch)
-            
-            curr_abs_pitch = abs(pitch)
-            if curr_abs_pitch < scan_state["best_reg_pitch"]:
-                if scan_state["best_reg_pitch"] < 2.0 and curr_abs_pitch > scan_state["best_reg_pitch"]:
-                    pass 
-                else:
-                    scan_state["best_reg_pitch"] = curr_abs_pitch
-                    scan_state["best_reg_frame"] = rgb_roi.copy()
+            rekyc["templates"].append(cur_enc.tolist())
+            rekyc["step"] += 1
+            rekyc["hold_streak"] = 0
 
-            p_range = max(scan_state["angles"]) - min(scan_state["angles"])
-            req_range = 10.0 if mouth_occluded else 15.0
-            frame_count = len(scan_state["encodings"])
-            min_frames = 15
-            
-            prog_angle = min((p_range / req_range) * 100, 100)
-            prog_count = min((frame_count / min_frames) * 100, 100)
-            prog = int((prog_angle + prog_count) / 2)
-            
-            if prog >= 100 and frame_count >= min_frames:
-                final_enc = np.mean(np.array(scan_state["encodings"]), axis=0)
+            if rekyc["step"] < 5:
+                next_label, next_prompt = steps_meta[rekyc["step"]]
+                print(json.dumps({
+                    "success": True,
+                    "status": "sculpting",
+                    "progress": rekyc["step"] * 20,
+                    "oval_aligned": True,
+                    "reg_label": next_label,
+                    "detail": next_prompt,
+                    "features": features,
+                    "pitch": pitch,
+                    "cleanroom_mode": mouth_occluded
+                }), flush=True)
+            else:
+                final_enc = np.mean(np.array(rekyc["templates"], dtype=np.float32), axis=0)
+                final_norm = float(np.linalg.norm(final_enc))
+                if final_norm > 1e-6:
+                    final_enc = final_enc / final_norm
+                if reg:
+                    known_encs, owners = build_known_bank(reg)
+                    final_dists = cosine_distances(known_encs, final_enc) if known_encs else np.array([], dtype=np.float32)
+                    if len(final_dists) > 0 and float(np.min(final_dists)) < 0.52:
+                        match_idx = int(np.argmin(final_dists))
+                        match_name = owners[match_idx]['name']
+                        print(json.dumps({"success": False, "status": "duplicate_face", "match": match_name, "features": features}), flush=True)
+                        reset_scan_state()
+                        continue
                 user_id = uuid.uuid4().hex[:8]
-                
-                # Lưu ảnh hồ sơ thật (Profile Vision v3.5.0)
+
                 profile_dir = os.path.join(user_data_path, 'profiles')
                 if not os.path.exists(profile_dir): os.makedirs(profile_dir)
-                
+
                 thumb_name = f"{user_id}.jpg"
                 thumb_path = os.path.join(profile_dir, thumb_name)
-                
-                # Sử dụng ảnh "nhìn thẳng nhất" đã lưu trong bộ đệm (Smart Snapshot)
-                target_img = scan_state["best_reg_frame"] if scan_state["best_reg_frame"] is not None else rgb_roi
-                
-                # Resize ảnh ROI để tiết kiệm dung lượng
+                target_img = scan_state["best_reg_frame"] if scan_state["best_reg_frame"] is not None else cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
                 thumb_img = cv2.resize(target_img, (200, 200))
                 thumb_img_bgr = cv2.cvtColor(thumb_img, cv2.COLOR_RGB2BGR)
                 cv2.imwrite(thumb_path, thumb_img_bgr)
 
                 user = {
-                    "id": user_id, 
-                    "name": face_name, 
+                    "id": user_id,
+                    "name": face_name,
                     "model": final_enc.tolist(),
-                    "models": select_diverse_templates(scan_state["encodings"], k=5),
+                    "models": rekyc["templates"],
                     "thumbnail": thumb_name,
                     "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 }
                 reg.append(user)
                 save_registered_faces(user_data_path, reg)
-                print(json.dumps({"success": True, "status": "sculpt_complete", "progress": 100, "pitch": pitch, "features": features}), flush=True)
+                print(json.dumps({
+                    "success": True,
+                    "status": "sculpt_complete",
+                    "progress": 100,
+                    "oval_aligned": True,
+                    "pitch": pitch,
+                    "features": features
+                }), flush=True)
                 reset_scan_state()
-            else:
-                print(json.dumps({"success": True, "status": "sculpting", "progress": prog, "features": features, "pitch": pitch, "cleanroom_mode": mouth_occluded}), flush=True)
     except Exception as e:
         print(json.dumps({"success": False, "error": str(e)}), flush=True)

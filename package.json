@@ -1,6 +1,6 @@
 {
   "name": "faceid",
-  "version": "6.5.0",
+  "version": "6.6.0",
   "description": "FaceID Security Pro Screen Lock",
   "main": "main.js",
   "scripts": {
@@ -36,7 +36,8 @@
         "from": "models",
         "to": "models",
         "filter": [
-          "face_landmarker.task"
+          "face_landmarker.task",
+          "w600k_mbf.onnx"
         ]
       }
     ],

@@ -13,9 +13,9 @@ echo.
 echo [2/3] Khoi dong PyInstaller, compile Python Core 3D...
 call .venv\Scripts\pyinstaller --noconfirm --onedir --console --clean ^
   --name "WinBiometricRuntime" ^
-  --hidden-import "face_recognition" ^
+  --hidden-import "onnxruntime" ^
   --hidden-import "mediapipe" ^
-  --collect-data "face_recognition_models" ^
+  --collect-all "onnxruntime" ^
   --collect-all "mediapipe" ^
   --exclude-module "tkinter" ^
   --exclude-module "_tkinter" ^

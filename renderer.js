@@ -293,7 +293,10 @@ function stopCamera() {
 }
 
 // --- CAMERA OVERLAY HUD (HIỂN THỊ TRỰC TIẾP TRÊN VIDEO) ---
+let trackedOval = null;
+
 function clearCameraOverlay() {
+    trackedOval = null;
     if (octx && overlayCanvas) {
         octx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
     }
@@ -320,7 +323,7 @@ function drawCameraOverlay(result) {
     octx.clearRect(0, 0, cw, ch);
     if (!result) return;
 
-    let color = result.oval_aligned && result.status === 'verifying' ? '#00ff88' : getOverlayColor(result);
+    let color = result.oval_aligned && (result.status === 'verifying' || result.status === 'sculpting') ? '#00ff88' : getOverlayColor(result);
     let vignetteColor = 'rgba(0, 5, 12, 0.45)';
     if (result.flash_color === 'red') {
         vignetteColor = 'rgba(255, 24, 56, 0.92)';
@@ -330,14 +333,47 @@ function drawCameraOverlay(result) {
         color = '#3b8cff';
     }
 
-    // --- BANK-GRADE OVAL eKYC HUD (KHÔNG CHE MẶT/MẮT/MIỆNG) ---
+    // --- AUTO-TRACK OVAL HUD (BÁM MẶT MỌI GÓC TRÊN CAMERA CỐ ĐỊNH) ---
     const ovalScale = result.oval_scale || 1.0;
-    const cx = cw * 0.5;
-    const cy = ch * 0.47;
-    const baseRx = Math.min(cw * 0.23, ch * 0.28);
-    const baseRy = Math.min(ch * 0.36, baseRx * 1.38);
-    const rx = Math.min(cw * 0.42, baseRx * ovalScale);
-    const ry = Math.min(ch * 0.44, baseRy * ovalScale);
+    let targetCx = cw * 0.5;
+    let targetCy = ch * 0.47;
+    let targetRx = Math.min(cw * 0.23, ch * 0.28) * ovalScale;
+    let targetRy = Math.min(ch * 0.36, targetRx * 1.38);
+
+    const bbox = result.features?.bbox;
+    if (Array.isArray(bbox) && bbox.length === 4) {
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 480;
+        const scale = Math.max(cw / vw, ch / vh);
+        const drawnW = vw * scale;
+        const drawnH = vh * scale;
+        const offsetX = (cw - drawnW) / 2;
+        const offsetY = (ch - drawnH) / 2;
+        const bx1 = offsetX + bbox[0] * drawnW;
+        const by1 = offsetY + bbox[1] * drawnH;
+        const bx2 = offsetX + bbox[2] * drawnW;
+        const by2 = offsetY + bbox[3] * drawnH;
+
+        targetCx = Math.max(cw * 0.15, Math.min(cw * 0.85, (bx1 + bx2) * 0.5));
+        targetCy = Math.max(ch * 0.18, Math.min(ch * 0.82, (by1 + by2) * 0.5));
+        targetRx = Math.max(58, Math.min(cw * 0.36, (bx2 - bx1) * 0.58)) * ovalScale;
+        targetRy = Math.max(78, Math.min(ch * 0.44, (by2 - by1) * 0.58)) * ovalScale;
+    }
+
+    if (!trackedOval) {
+        trackedOval = { cx: targetCx, cy: targetCy, rx: targetRx, ry: targetRy };
+    } else {
+        const alpha = 0.35;
+        trackedOval.cx += (targetCx - trackedOval.cx) * alpha;
+        trackedOval.cy += (targetCy - trackedOval.cy) * alpha;
+        trackedOval.rx += (targetRx - trackedOval.rx) * alpha;
+        trackedOval.ry += (targetRy - trackedOval.ry) * alpha;
+    }
+
+    const cx = trackedOval.cx;
+    const cy = trackedOval.cy;
+    const rx = Math.min(cw * 0.42, trackedOval.rx);
+    const ry = Math.min(ch * 0.44, trackedOval.ry);
 
     // Vùng ngoài Oval: tối nhẹ khi bình thường, hoặc phát sáng đỏ/xanh khi Screen Flash eKYC
     octx.save();
@@ -366,7 +402,7 @@ function drawCameraOverlay(result) {
     // Nhãn hướng dẫn ngắn gọn PHÍA TRÊN Oval (không bao giờ che mặt)
     let label = 'NHÌN THẲNG VÀO KHUNG';
     if (isRegistering) {
-        label = `ĐANG ĐĂNG KÝ • ${result.progress || 0}%`;
+        label = result.reg_label || `ĐANG ĐĂNG KÝ • ${result.progress || 0}%`;
     } else if (result.status === 'spoofing_detected') {
         label = 'PHÁT HIỆN GIẢ MẠO';
     } else if (result.status === 'unknown') {
@@ -862,7 +898,7 @@ ipcRenderer.on('python-result', (event, result) => {
             if (result.cleanroom_mode) statusPrefix = "[PHÒNG SẠCH - OPTICS v5.0] ";
             else if (result.mask_detected) statusPrefix = "[CHẾ ĐỘ CHE KHUẤT] ";
             
-            updateUIStatus(statusPrefix + (isRegistering ? `ĐANG PHÁC THẢO: ${scanProgress}%` : "ĐANG ĐỊNH VỊ KHUÔN MẶT..."));
+            updateUIStatus(statusPrefix + (isRegistering ? (result.detail || `ĐANG PHÁC THẢO: ${scanProgress}%`) : "ĐANG ĐỊNH VỊ KHUÔN MẶT..."));
             scanScreen.classList.remove('spoofing-alert', 'blink-prompt');
         } else if (result.status === "spoofing_detected") {
             // --- ANTI-SPOOFING: PHÁT HIỆN GIẢ MẠO v6.0 ---
