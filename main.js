@@ -271,9 +271,15 @@ function compileUpdater() {
     const userDataPath = app.getPath('userData');
     const exePath = path.join(userDataPath, 'FaceID_Updater_v2.exe'); 
     
-    // TỐI ƯU KHỞI ĐỘNG (v6.3.1): Bỏ qua biên dịch nếu file thực thi đã tồn tại
-    if (fs.existsSync(exePath)) {
-        logToFile("FaceID Updater binary already exists. Skipping compilation.");
+    const formSourceCheck = path.join(__dirname, 'UpdateForm.cs');
+    let needsRecompile = !fs.existsSync(exePath);
+    if (!needsRecompile && fs.existsSync(formSourceCheck)) {
+        try {
+            needsRecompile = fs.statSync(formSourceCheck).mtimeMs > fs.statSync(exePath).mtimeMs;
+        } catch (e) {}
+    }
+    if (!needsRecompile) {
+        logToFile("FaceID Updater binary already up-to-date. Skipping compilation.");
         return;
     }
 

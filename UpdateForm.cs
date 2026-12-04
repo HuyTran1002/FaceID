@@ -238,19 +238,33 @@ namespace FaceID
             string originalExePath = updateParams.ExePath;
             string installDir = Path.GetDirectoryName(originalExePath) ?? "";
 
-            // NSIS yêu cầu /D= ở cuối cùng và không bọc ngoặc kép
-            string cmdArgs = string.Format(
-                "/c timeout /t 1 /nobreak >nul & start \"\" /wait \"{0}\" /S /D={1}& start \"\" \"{2}\" & del /f /q \"{0}\"",
-                newExePath, installDir, originalExePath);
-
-            Process.Start(new ProcessStartInfo
+            // Ghi InstallLocation vào Registry rồi chạy NSIS /S (tránh bug crash System.dll 0xC0000005 khi truyền /D= có dấu cách trên Windows 11)
+            try
             {
-                FileName = "cmd.exe",
-                Arguments = cmdArgs,
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            });
-            
+                Microsoft.Win32.Registry.SetValue(
+                    @"HKEY_CURRENT_USER\Software\961fad6d-9b50-52be-b46e-57977567f178",
+                    "InstallLocation",
+                    installDir);
+            }
+            catch { }
+
+            ProcessStartInfo psi = new ProcessStartInfo
+            {
+                FileName = newExePath,
+                Arguments = "/S",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (Process p = Process.Start(psi))
+            {
+                if (p != null) p.WaitForExit();
+            }
+            try { if (File.Exists(newExePath)) File.Delete(newExePath); } catch { }
+            if (File.Exists(originalExePath))
+            {
+                Process.Start(new ProcessStartInfo { FileName = originalExePath, UseShellExecute = true });
+            }
+
             Application.Exit();
             Environment.Exit(0);
         }
